@@ -147,3 +147,49 @@ test('hold save receipt clears only matched success; replay and failures remain 
   candidates.acknowledgeProactiveCandidateIds([c.candidate_id], 'write-candidate', x.env);
   assert.equal(candidates.summarizeProactiveCandidates(x.env).categories['hold-candidate'], 0);
 });
+
+test('table cue requires repeated records, a previous metric comparison or shaped numeric results', () => {
+  for (const text of ['run ごとの指標を記録しておいて', '前回の指標と比べて',
+    'Track settings by product', '| alpha | 12ms | 23 |\n| beta | 14ms | 25 |']) {
+    assert.equal(signals.tableCandidate(text), true, text);
+  }
+  for (const text of ['いまの件数は 13 件です', '1, 2, 3 と入力しました', 'この会議の出席者一覧',
+    '製品ごとの設定は一時的なので保存しない', '各実験の判断理由を記録',
+    '> run ごとの指標を記録しておいて', '```\nrun ごとの指標を記録しておいて\n```',
+    'alpha | 1 | 2\nalpha | 3 | 4', '実行A は 21ms、実行B は23ms']) {
+    assert.equal(signals.tableCandidate(text), false, text);
+  }
+});
+
+test('both prompt hooks emit an advisory table cue without adding a retention candidate', t => {
+  const x = fixture(t), text = 'PRIVATE-TABLE-LABEL\n| run-a | 12ms | 23 |\n| run-b | 14ms | 25 |';
+  const turn = crypto.randomUUID();
+  const outputs = [
+    claude('user-prompt-submit.js', { session_id: sid, prompt: text }, x.env),
+    codex.handle(prompt(turn, text), x.env),
+  ];
+  for (const output of outputs) {
+    assert.match(output.hookSpecificOutput.additionalContext, /table-candidate.*個人テーマ.*最初の表/);
+    assert.doesNotMatch(output.hookSpecificOutput.additionalContext, /PRIVATE-TABLE-LABEL|12ms/);
+  }
+  assert.equal(candidates.pendingProactiveCandidates(x.env).length, 0);
+  assert.equal(codex.handle(stop(turn), x.env), null);
+  assert.doesNotMatch(fs.readFileSync(codex.statePath(x.env), 'utf8'), /table-candidate|PRIVATE-TABLE-LABEL|12ms/);
+  for (const extra of [{agent_id:'worker'}, {source:'subagent'}, {prompt:text + '\n秘密は保存しない'}]) {
+    const input = { session_id:sid, prompt:text, ...extra };
+    assert.doesNotMatch(JSON.stringify(claude('user-prompt-submit.js', input, x.env)), /table-candidate/);
+    assert.doesNotMatch(JSON.stringify(codex.handle(prompt(crypto.randomUUID(), text, extra), x.env)), /table-candidate/);
+  }
+});
+
+test('Claude and Codex skills carry the same table policy', () => {
+  const mirror = path.join(root, '../codex');
+  const codexSkillRoot = fs.existsSync(mirror) ? mirror : path.join(root, '../codex-plugins/priors');
+  const tableSection = base => fs.readFileSync(path.join(base, 'skills/priors/SKILL.md'), 'utf8').replace(/\r\n/g,'\n')
+    .match(/^## 表の記憶\n([\s\S]+?)(?=^## )/m)?.[1];
+  const canonical = tableSection(root);
+  assert.match(canonical, /find_tables.*固定版.*表と版/);
+  assert.match(canonical, /アーカイブ・書き出し.*利用者の確認/);
+  assert.match(canonical, /表を書くときは.*resolved_session_id.*まだ持っていないときと.*theme_switch_required.*ときだけ.*session_id.*付けずに.*context_open\(theme\).*resolved_session_id.*再送.*ほかのテーマ.*元の.*session_id.*使い続ける/);
+  assert.equal(tableSection(codexSkillRoot), canonical);
+});

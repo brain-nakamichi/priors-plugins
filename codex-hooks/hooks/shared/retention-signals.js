@@ -58,6 +58,36 @@ function isHarnessMessage(prompt) {
   return rest.length === 0;
 }
 
+const TABLE_GUIDANCE = 'Priors: table-candidate。同じ形の値が繰り返し必要か判断し、対象が個人テーマで表の道具が利用できる場合だけ既存表を探す。候補は保存の許可ではない。最初の表は作成前に利用者へ確認する。';
+const TABLE_REPEAT = /(?:run|実験|試行|評価|版|製品|機体|実行|条件|ケース|モデル)(?:\s+)?(?:ごと|毎|別)|(?:各|前回と今回の)(?:run|実験|試行|評価|版|製品|機体|実行|条件|ケース|モデル)|\b(?:per|each|previous)\s+(?:run|experiment|version|model|product|trial)s?\b|\bby\s+(?:run|experiment|version|model|product|trial)\b/iu;
+const TABLE_DATA = /(?:指標|測定値|測定結果|計測結果|比較結果|件数|設定値|設定|集計|成績|所要時間|遅延|精度|費用|一覧|metrics?|measurements?|counts?|settings?|latency|scores?|results?)/iu;
+const TABLE_INTENT = /(?:記録|残し|保存|比較|比べ|集計|一覧|追記|更新|前回|record|track|compare|log|append|update|previous)/iu;
+const TABLE_EXCLUDED = /(?:記録|保存|表に)(?:は|を)?(?:しない|しなくて|するな)|一時的|その場だけ|秘密|パスワード|認証情報|\b(?:do not|don.t|never)\b.{0,24}\b(?:save|record|store)\b|\b(?:temporary|password|secrets?|credentials?)\b/iu;
+const TABLE_NUMBER = /^[-+−]?\d+(?:[.,]\d+)*(?:\s*(?:%|ms|s|秒|件|回|MB|GB))?$/iu;
+
+function tableCandidate(prompt) {
+  if (typeof prompt !== 'string' || prompt.length > 8192 || startsLikeHarness(prompt)) return false;
+  const text = prompt.replace(/<(?:in-app-browser-context|environment_context)\b[^>]*>[\s\S]*?<\/(?:in-app-browser-context|environment_context)>/gu, '')
+    .replace(/```[\s\S]*?(?:```|$)/gu, '').replace(/^\s*>[^\n]*$/gmu, '').trim();
+  if (!text || startsLikeHarness(text) || TABLE_EXCLUDED.test(text)) return false;
+  const comparingEarlier = /(?:前回|\bprevious\b)/iu.test(text) && /(?:比較|比べ|\bcompare\b)/iu.test(text);
+  if (TABLE_DATA.test(text) && (comparingEarlier || TABLE_REPEAT.test(text) && TABLE_INTENT.test(text))) return true;
+
+  // Pasted results: two independently labelled, equally shaped numeric rows.
+  // A numeric sequence, a heading, or prose containing a few numbers is insufficient.
+  const shapes = new Map();
+  for (const line of text.split(/\r?\n/u)) {
+    const fields = line.trim().replace(/^\||\|$/gu, '').split(/[|\t]/u).map(field => field.trim());
+    if (fields.length < 2 || fields.length > 16 || !/\p{L}/u.test(fields[0]) ||
+        !fields.slice(1).every(field => TABLE_NUMBER.test(field))) continue;
+    const labels = shapes.get(fields.length) ?? new Set();
+    labels.add(fields[0]);
+    if (labels.size >= 2) return true;
+    shapes.set(fields.length, labels);
+  }
+  return false;
+}
+
 function proactiveSignals(prompt) {
   if (isHarnessMessage(prompt)) return [];
   const text = prompt.toLocaleLowerCase();
@@ -87,4 +117,4 @@ function proactiveConfidence(prompt, signals) {
   return 'low';
 }
 
-module.exports={proactiveSignals,proactiveConfidence,isHarnessMessage,startsLikeHarness,deferredCandidate,DEFERRED_HIGH,HOLD_GUIDANCE};
+module.exports={proactiveSignals,proactiveConfidence,isHarnessMessage,startsLikeHarness,deferredCandidate,DEFERRED_HIGH,HOLD_GUIDANCE,tableCandidate,TABLE_GUIDANCE};

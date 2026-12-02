@@ -1,6 +1,6 @@
 {
   "name": "priors-hooks",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Priorsの保存候補・保存成功・コンパクト点検を支える独立フック",
   "author": { "name": "Priors" },
   "hooks": "./hooks/hooks.json",

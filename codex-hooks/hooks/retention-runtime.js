@@ -1,7 +1,7 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto');
 const {inspectSensitiveInput}=require('./shared/sensitive-input.js');
-const {proactiveSignals,isHarnessMessage,HOLD_GUIDANCE}=require('./shared/retention-signals.js');
+const {proactiveSignals,isHarnessMessage,HOLD_GUIDANCE,tableCandidate,TABLE_GUIDANCE}=require('./shared/retention-signals.js');
 const {parseSavedResponse}=require('./shared/save-response.js');
 const {pendingCardNotice}=require('./shared/pending-card-notice.js');
 const checkpoint=require('./shared/compact-checkpoint.js');
@@ -69,6 +69,7 @@ function prompt(input,env){
   if(previous)lines.push('Priors: 前ターンの保存候補が未確認です。必要なら出所を確認して扱い、保存済みと推測しないでください。');
   if(t.candidate_id)lines.push(`Priors: 保存候補（${categories.join(' / ')}）。重要なものだけ判断して保存し、成功ID・版を確認してください。今回の候補に対応する保存だけ candidate_id=${t.candidate_id} を指定できます。`);
   if(categories.includes('hold-candidate'))lines.push(HOLD_GUIDANCE);
+  if(tableCandidate(p))lines.push(TABLE_GUIDANCE);
   return lines.length?{hookSpecificOutput:{hookEventName:'UserPromptSubmit',additionalContext:lines.join('\n')}}:null;
  });
 }

@@ -18,6 +18,17 @@ Priors keeps you from repeating the same investigation or explanation, from maki
 
 Use the Priors MCP server when prior project decisions, design notes, or handoffs would help.
 
+## 表の記憶
+
+道具の一覧に表の道具があり、対象が権限のある個人テーマの場合に使う。一覧に無い場合は何もしない。書込みは公開されている操作と既存の認可に従う。テーマや対象が曖昧なら確認する。
+
+- **参照**　過去の数値・一覧・比較が今回の回答や判断を左右し、手元に足りないときは、通常の recall に加えて、対象テーマの表を `table_memory_table` の `find_tables` で題名や概要から探す。該当する固定版の値を `table_memory_search` の `filter` または `table_memory_cell` の `get` で確認し、回答に使った表と版を示す。
+- **作成**　run ごとの指標、製品ごとの設定、評価の版ごとの件数など、同じ型の値が繰り返し出て後で参照するなら表を検討する。用途の同じ表を先に検索して、あれば `table_memory_row` で行を足す。別用途の表が必要なら、`table_memory_class` で列型を用意し `table_memory_table` で作る。
+- **最初の表**　表を持つテーマはアーカイブ・書き出しができなくなる（段 1b 未実装）。対象テーマに生きている表が既にあると確認できなければ、この影響を説明して利用者の確認を得てからクラスや表を作る。用途を絞った検索の空振りは表が無い証拠にしない。必要なら `find_tables` を query なしで使い、失敗・権限拒否・不明は未確認として扱う。確認済みの既存表への追加・更新や、既に表を持つテーマへの新表の作成は、通常の認可内で AI が判断できる。
+- **書き込み先**　表を書くときは、そのテーマの `resolved_session_id` を使う。まだ持っていないときと `theme_switch_required` が返ったときだけ、`session_id` を付けずに `context_open(theme)` で開き、返った `resolved_session_id` で書く（再送する）。ほかのテーマの書き込みには、元の `session_id` を使い続ける。
+- **編集**　新しい回の値は行として追加し、同じ回の途中経過や訂正は現在版を読み直して更新する。途中は `draft`、揃ったら `final`。空・ゼロ・未設定を区別する。版競合では再取得して判断し、成功応答の表 ID と版で確認する。記憶から転記するときは `origin=memory` と固定版 `sources` を使う。
+- **通常の記憶**　単発の事実、決定・経緯・理由は通常の記憶に残し、表と記憶を相互参照する。秘密、保存権限のない値、会話かぎりの一時値は表に入れない。`table-candidate` は確認のきっかけであり、作成の許可でも実行済みの証拠でもない。
+
 ## Delegate bounded memory work
 
 Handle a simple get/save or notice of important information yourself; do not delegate a task that needs only one read or one save. Delegate only a multi-step memory task, such as full subtheme pagination, duplicate checks, or index maintenance, to one available priors-memory agent or collaboration worker. Before delegating, read [`agents/priors-memory.toml`](../../agents/priors-memory.toml), pass its `developer_instructions` verbatim with a bounded task and the explicit theme, resolved session_id, task facts, caller-authorized candidate IDs, only relevant parent-turn facts/receipts, and an optional call_budget into a fresh-context worker (fork with no history when supported). The worker does not inherit the full parent conversation; keep one writer per candidate. If no agent or collaboration tool is available, follow the bundled contract directly and do not claim delegation. Codex plugin subagent auto-discovery is not assumed. Do not install anything or edit agent configuration.
