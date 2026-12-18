@@ -27,13 +27,11 @@ test('Codex update notices read local and published compatibility manifests', as
   const current = JSON.parse(fs.readFileSync(path.join(root, '.codex-plugin/plugin.json'), 'utf8')).version;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'priors-update-manifest-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const saved = global.fetch;
-  t.after(() => { global.fetch = saved; });
-  global.fetch = async url => {
+  const read = async url => {
     assert.equal(String(url), 'https://raw.githubusercontent.com/brain-nakamichi/priors-plugins/main/codex-hooks/.codex-plugin/plugin.json');
-    return { ok: true, text: async () => JSON.stringify({ version: current }) };
+    return { version: current };
   };
-  assert.equal(await checkPluginUpdate({ PRIORS_PLUGIN_UPDATE_STATE_FILE: path.join(dir, 'state.json') }), null);
+  assert.equal(await checkPluginUpdate({ PRIORS_PLUGIN_UPDATE_STATE_FILE: path.join(dir, 'state.json') }, read), null);
   assert.equal(fs.existsSync(path.join(dir, 'state.json')), false);
 });
 

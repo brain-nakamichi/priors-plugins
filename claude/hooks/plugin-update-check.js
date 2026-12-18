@@ -3,11 +3,10 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { requestJson } = require('./update-https.js');
 
 const CLIENT = 'claude';
 const DEFAULT_URL = 'https://raw.githubusercontent.com/brain-nakamichi/priors-plugins/main/claude/.claude-plugin/plugin.json';
-const MAX_BODY = 64 * 1024;
-const DEFAULT_TIMEOUT_MS = 1500;
 const NOTIFY_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 function parseVersion(value) {
@@ -56,18 +55,13 @@ function allowedUrl(raw, env) {
   } catch { return null; }
 }
 
-async function checkPluginUpdate(env = process.env) {
+async function checkPluginUpdate(env = process.env, readJson = requestJson) {
   const current = currentVersion();
   const url = allowedUrl(env.PRIORS_PLUGIN_UPDATE_URL || DEFAULT_URL, env);
-  if (!url || typeof fetch !== 'function') return null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Number(env.PRIORS_PLUGIN_UPDATE_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
+  if (!url) return null;
   try {
-    const res = await fetch(url, { method: 'GET', redirect: 'error', signal: controller.signal, headers: { accept: 'application/json' } });
-    if (!res.ok) return null;
-    const text = await res.text();
-    if (Buffer.byteLength(text, 'utf8') > MAX_BODY) return null;
-    const raw = JSON.parse(text).version;
+    const manifest = await readJson(url, { timeout: env.PRIORS_PLUGIN_UPDATE_TIMEOUT_MS, headers: { accept: 'application/json' } });
+    const raw = manifest?.version;
     if (!newer(raw, current)) return null;
     // Only the validated numeric version reaches the model context (never free text after - or +).
     const latest = parseVersion(raw).join('.');
@@ -78,7 +72,6 @@ async function checkPluginUpdate(env = process.env) {
     writeState(file, state);
     return `Priorsプラグインに更新があります（Claude: ${current} → ${latest}）。利用者が更新を選ぶ場合は「claude plugin marketplace update priors」→「claude plugin update priors@priors -s user」の順に実行し、Claude Codeを再起動します。removeや再登録、token・MCP設定の変更は行いません。`;
   } catch { return null; }
-  finally { clearTimeout(timer); }
 }
 
 module.exports = { checkPluginUpdate, currentVersion, parseVersion, newer };

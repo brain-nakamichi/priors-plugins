@@ -3,12 +3,10 @@
 
 /** Read-free discovery hook. Every Priors read and write is chosen by AI per task. */
 function emit(additionalContext, systemMessage) {
-  // Exit as soon as the output is flushed: an aborted update check can leave a socket
-  // connecting for ~10 s (undici connect timeout), which would hold the hook process open.
   process.stdout.write(JSON.stringify({
     systemMessage,
     hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext },
-  }), () => process.exit(0));
+  }));
 }
 
 async function main() {
@@ -25,5 +23,5 @@ if (process.argv.includes('--selftest')) {
   process.stdout.write('Priors SessionStart is discovery-only; it does not read memory or connect to MCP.\n');
 } else {
   // Hooks must never fail the session: any error ends silently with exit 0.
-  main().catch(() => process.exit(0));
+  main().catch(() => {});
 }

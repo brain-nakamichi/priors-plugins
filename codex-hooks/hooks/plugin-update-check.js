@@ -3,12 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {coreVersion} from './core-version.js';
+import transport from './shared/update-https.js';
+const { requestJson } = transport;
 
 const CLIENT = 'codex-hooks';
 // GEN-541 (historical; 0.1.67 uses compatibility manifest): 公開リポの実パスは codex/plugin.json（旧 codex/priors/plugin.json は 404 で通知が一度も出なかった）
 const DEFAULT_URL = 'https://raw.githubusercontent.com/brain-nakamichi/priors-plugins/main/codex-hooks/.codex-plugin/plugin.json';
-const MAX_BODY = 64 * 1024;
-const DEFAULT_TIMEOUT_MS = 1500;
 const NOTIFY_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 function parseVersion(value) {
@@ -33,19 +33,17 @@ function writeState(file, state) {
 function allowedUrl(raw, env) {
   try { const u = new URL(raw); if (u.protocol !== 'https:') return null; const extra = String(env.PRIORS_PLUGIN_UPDATE_ALLOWED_HOSTS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean); if (!new Set(['raw.githubusercontent.com', ...extra]).has(u.hostname.toLowerCase())) return null; return u; } catch { return null; }
 }
-export async function checkPluginUpdate(env = process.env) {
+export async function checkPluginUpdate(env = process.env, readJson = requestJson) {
   const current = currentVersion(); const url = allowedUrl(env.PRIORS_PLUGIN_UPDATE_URL || DEFAULT_URL, env);
-  if (!url || typeof fetch !== 'function') return null;
-  const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), Number(env.PRIORS_PLUGIN_UPDATE_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
+  if (!url) return null;
   try {
-    const res = await fetch(url, { method: 'GET', redirect: 'error', signal: controller.signal, headers: { accept: 'application/json' } });
-    if (!res.ok) return null; const text = await res.text(); if (Buffer.byteLength(text, 'utf8') > MAX_BODY) return null;
-    const latest = JSON.parse(text).version; if (!newer(latest, current)) return null;
+    const manifest = await readJson(url, { timeout: env.PRIORS_PLUGIN_UPDATE_TIMEOUT_MS, headers: { accept: 'application/json' } });
+    const latest = manifest?.version; if (!newer(latest, current)) return null;
     const file = statePath(env); const state = readState(file); const now = Date.now(); const previous = state[CLIENT];
     if (previous && previous.version === latest && now - Number(previous.notifiedAt) < NOTIFY_INTERVAL_MS) return null;
     state[CLIENT] = { version: latest, notifiedAt: now }; writeState(file, state);
     return `Priors Hooksに更新があります（${current} → ${latest}）。marketplaceを更新し、priors-hooks@priorsを更新後、CLI /hooksで5フックを確認・再信頼してください。token・MCP設定は変更しません。`;
-  } catch { return null; } finally { clearTimeout(timer); }
+  } catch { return null; }
 }
 
 // GEN-542 (Codex review): the Codex SessionStart does not otherwise talk to the server, so this hook performs its own
@@ -59,18 +57,16 @@ function allowedMcpUrl(raw, env) {
     if (!new Set(['priors-brain9.vercel.app', ...extra]).has(u.hostname.toLowerCase())) return null; return u;
   } catch { return null; }
 }
-export async function checkPluginContract(env = process.env) {
+export async function checkPluginContract(env = process.env, readJson = requestJson) {
   const current=coreVersion(env);if(!current)return null;
   const token = env.PRIORS_TOKEN_CODEX_V1; const url = allowedMcpUrl(env.PRIORS_MCP_URL || DEFAULT_MCP_URL, env);
-  if (!token || !url || typeof fetch !== 'function') return null;
-  const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), Number(env.PRIORS_PLUGIN_UPDATE_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
+  if (!token || !url) return null;
   try {
-    const res = await fetch(url, { method: 'POST', redirect: 'error', signal: controller.signal,
+    const reply = await readJson(url, { method: 'POST', timeout: env.PRIORS_PLUGIN_UPDATE_TIMEOUT_MS,
       headers: { 'content-type': 'application/json', accept: 'application/json', authorization: `Bearer ${token}` },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {},
         clientInfo: { name: 'priors-plugin-codex', version: current } } }) });
-    if (!res.ok) return null; const text = await res.text(); if (Buffer.byteLength(text, 'utf8') > MAX_BODY) return null;
-    const result = (JSON.parse(text) || {}).result; if (!result || typeof result !== 'object') return null;
+    const result = reply?.result; if (!result || typeof result !== 'object') return null;
     const contract = result.priors_contract || (result._meta && result._meta.priors_contract) || null;
     const minimum = contract && contract.minimum_plugin ? contract.minimum_plugin.codex : undefined;
     const flagged = Array.isArray(result.warnings) && result.warnings.includes('plugin_outdated');
@@ -80,21 +76,19 @@ export async function checkPluginContract(env = process.env) {
     if (previous && previous.version === required && now - Number(previous.notifiedAt) < NOTIFY_INTERVAL_MS) return null;
     state[key] = { version: required, notifiedAt: now }; writeState(file, state);
     return `Priorsサーバーはプラグイン ${required} 以上を要求しています（Codex: ${current}）。CodexのPriors marketplaceを更新してからプラグインを再インストールし、Codexを再起動してください。token・MCP設定は変更しません。`;
-  } catch { return null; } finally { clearTimeout(timer); }
+  } catch { return null; }
 }
 
-export async function checkCoreUpdate(env=process.env){
+export async function checkCoreUpdate(env=process.env,readJson=requestJson){
  const current=coreVersion(env);if(!current)return null;
  const url=allowedUrl(env.PRIORS_CORE_PLUGIN_UPDATE_URL||'https://raw.githubusercontent.com/brain-nakamichi/priors-plugins/main/codex/.codex-plugin/plugin.json',env);
- if(!url||typeof fetch!=='function')return null;
- const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Number(env.PRIORS_PLUGIN_UPDATE_TIMEOUT_MS)||DEFAULT_TIMEOUT_MS);
+ if(!url)return null;
  try{
-  const res=await fetch(url,{redirect:'error',signal:controller.signal,headers:{accept:'application/json'}});
-  if(!res.ok)return null;const text=await res.text();if(Buffer.byteLength(text)>MAX_BODY)return null;
-  const latest=JSON.parse(text).version;if(!newer(latest,current))return null;
+  const manifest=await readJson(url,{timeout:env.PRIORS_PLUGIN_UPDATE_TIMEOUT_MS,headers:{accept:'application/json'}});
+  const latest=manifest?.version;if(!newer(latest,current))return null;
   const file=statePath(env),state=readState(file),previous=state['codex-core'],now=Date.now();
   if(previous&&previous.version===latest&&now-Number(previous.notifiedAt)<NOTIFY_INTERVAL_MS)return null;
   state['codex-core']={version:latest,notifiedAt:now};writeState(file,state);
   return `Priors本体に更新があります（${current} → ${latest}）。priors@priorsを更新してください。priors-hooksを更新しない場合、フックの再信頼は不要です。`;
- }catch{return null;}finally{clearTimeout(timer);}
+ }catch{return null;}
 }
