@@ -12,7 +12,7 @@ description: 重要情報を保持し、関連する過去情報を必要なと�
 - **参照**　過去の数値・一覧・比較が今回の回答や判断を左右し、手元に足りないときは、通常の recall に加えて、対象テーマの表を `table_memory_table` の `find_tables` で題名や概要から探す。該当する固定版の値を `table_memory_search` の `filter` または `table_memory_cell` の `get` で確認し、回答に使った表と版を示す。
 - **作成**　run ごとの指標、製品ごとの設定、評価の版ごとの件数など、同じ型の値が繰り返し出て後で参照するなら表を検討する。用途の同じ表を先に検索して、あれば `table_memory_row` で行を足す。別用途の表が必要なら、`table_memory_class` で列型を用意し `table_memory_table` で作る。
 - **最初の表**　表を持つテーマはアーカイブ・書き出しができなくなる（段 1b 未実装）。対象テーマに生きている表が既にあると確認できなければ、この影響を説明して利用者の確認を得てからクラスや表を作る。用途を絞った検索の空振りは表が無い証拠にしない。必要なら `find_tables` を query なしで使い、失敗・権限拒否・不明は未確認として扱う。確認済みの既存表への追加・更新や、既に表を持つテーマへの新表の作成は、通常の認可内で AI が判断できる。
-- **書き込み先**　表を書くときは、そのテーマの `resolved_session_id` を使う。まだ持っていないときと `theme_switch_required` が返ったときだけ、`session_id` を付けずに `context_open(theme)` で開き、返った `resolved_session_id` で書く（再送する）。ほかのテーマの書き込みには、元の `session_id` を使い続ける。
+- **書き込み先**　表を書くときは、そのテーマの `resolved_session_id` を使う。まだ持っていないときと `theme_switch_required` が返ったときだけ、`session_id` を付けずに `context_open(theme)` で開き、返った `resolved_session_id` で書く（再送する）。ほかのテーマの書き込みには、元の `session_id` を使い続ける。 主テーマと異なる表へ書く場合は、表のセッションを開く手順とは別に、この手順書のテーマをまたぐ書き込みの同意条件を満たす。
 - **編集**　新しい回の値は行として追加し、同じ回の途中経過や訂正は現在版を読み直して更新する。途中は `draft`、揃ったら `final`。空・ゼロ・未設定を区別する。版競合では再取得して判断し、成功応答の表 ID と版で確認する。記憶から転記するときは `origin=memory` と固定版 `sources` を使う。
 - **通常の記憶**　単発の事実、決定・経緯・理由は通常の記憶に残し、表と記憶を相互参照する。秘密、保存権限のない値、会話かぎりの一時値は表に入れない。`table-candidate` は確認のきっかけであり、作成の許可でも実行済みの証拠でもない。
 
@@ -163,7 +163,10 @@ historical claimの背景をさらに調べる必要がある場合は、返さ�
 - **「〜しない」と決めたら `rejected_actions` を付ける**（決定・規則・却下案）。guard が照合するのは却下の行動の文（`{action, reason}`）と題名で、本文に書いた「〜しない」は照合されない。`action` は、将来の計画に出てきそうな日本語の言い回しで書く（識別子で書くなら日本語の言い換えも並べる）。
 - **memory_type** は手順／事実・関係／出来事／作業中の状態を見極め、同じく enum から選ぶ。
 - `session_id` は対象操作の契約で求められた場合に指定する。必要な場合は自分が呼んだ `context_open` の応答（`resolved_session_id`）から取得する。Priorsの全利用に `context_open` が必須という意味ではない。
-- 書込先が主テーマと違うと `theme_switch_required` で一度止まる。**書込先テーマ（prefix と表示名）を利用者に提示し同意を得てから** `confirm_theme_switch: true` で再送する。自己判断で確認済みとしない。
+- **主テーマと異なるテーマへ書く前に**、利用者が現在有効としている振り分けの決まりを、作業開始時の Tier B または必要な範囲の検索で確かめる。題名だけのときは `get` で本文を読んでから使う。
+- 書込先に選んだテーマが Priors 上で**個人テーマ**と確認でき、その書き込みが決まりに該当し、決まりがそのテーマへの**確認なしの書き込みを明記**している場合は、今回の確認を省ける。書き込みが成功したら、**その応答の報告に書込先の prefix と表示名を必ず書く**。
+- **共有テーマ（グループなど）、決まりにないテーマ、決まりが読めない場合、適用や共有範囲が曖昧な場合**は、書き込む前に書込先の prefix と表示名を利用者に提示し、毎回同意を得る。記憶の文は既存の書込権限を広げず、共有テーマへの確認を省く根拠にもならない。操作自体に別の確認が必要なら、その手順も守る。
+- `theme_switch_required` が返り、対象の道具が `confirm_theme_switch` を備える場合は、上の条件で確認を省けるか、今回の同意を得てから、`confirm_theme_switch: true` を付けて同じ `idempotency_key` で再送する。確認フラグのない道具では、その道具のセッション手順に従う。
 - **再送では `idempotency_key` を変えない**（`confirm_theme_switch` の付け直し、`rate_limited` 後、通信失敗）。内容を変えるときだけ新しい鍵にする。
 - 測った／推測した／聞いた の区別は `refs.observations`（kind と claim、任意の出所参照）に残す。出所は申告で、検証や加点ではない。現況のまとめは普通の記憶に `current-summary` タグ。
 - 試験・練習の書込は評価専用テーマ **ZZPROBE**（`theme` に指定）へ。
@@ -191,7 +194,7 @@ historical claimの背景をさらに調べる必要がある場合は、返さ�
 |---|---|
 | `unauthorized` | token が無効・失効・期限切れ。**値は読まない・出さない**。管理者に再発行を依頼 |
 | `forbidden` | この credential では呼べない（読取専用・権限外）。設定は変えず利用者・管理者に伝える |
-| `theme_switch_required` | 4 節の手順（利用者に書込先を提示 → 同意 → 同じ `idempotency_key` で `confirm_theme_switch: true`。作業メモは hint） |
+| `theme_switch_required` | 4 節で個人テーマの例外に該当するか確かめ、該当しなければ書込先を利用者に提示して同意を得る。フラグ対応の道具は同じ `idempotency_key` で `confirm_theme_switch: true` を付けて再送する。表などフラグのない道具は専用のセッション手順に従う。 |
 | `invalid_input` | 未知の enum・allowlist 外・必須欠落。details の `field`/`reason` と tool 定義を見て直す。続くなら `priors_contract.minimum_plugin` と自身の版を比べ更新 |
 | `not_found` | ID かテーマ prefix の誤り。`themes` と `id_syntax` で確認 |
 | `rate_limited` | `retry_after_seconds` 待って同じ `idempotency_key` で 1 回だけ再試行 |

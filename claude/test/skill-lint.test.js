@@ -62,6 +62,18 @@ test('states the rules the design requires', () => {
   assert.match(body, /hook input の `session_id`.*渡さない/);
 });
 
+test('both skills require user consent for cross-theme writes outside the personal routing exception', () => {
+  const codexBody = fs.readFileSync(CODEX_SKILL, 'utf8');
+  assert.match(body, /Tier B.*検索.*題名だけ.*`get`.*本文/);
+  assert.match(body, /個人テーマ.*確認なしの書き込みを明記.*応答の報告.*prefix と表示名/);
+  assert.match(body, /共有テーマ.*決まりにないテーマ.*決まりが読めない.*曖昧.*毎回同意.*書込権限を広げず/);
+  assert.match(body, /表のセッションを開く手順とは別に、この手順書のテーマをまたぐ書き込みの同意/);
+  assert.match(codexBody, /Tier B.*search.*only the title.*body with `get`/);
+  assert.match(codexBody, /personal theme.*without asking.*prefix and display name in the same response/);
+  assert.match(codexBody, /shared theme.*missing from the rule.*unreadable rule.*uncertainty.*consent before each write.*cannot expand existing write permissions/);
+  assert.match(codexBody, /theme_switch_required.*confirm_theme_switch: true.*same `idempotency_key`/);
+});
+
 test('Codex/Claude 共通の保持・Recall基準と機能合成を明記する', () => {
   assert.match(body, /自発的に考えるための手掛かり（Claude \/ Codex 共通）/);
   assert.match(body, /Recall候補/);
