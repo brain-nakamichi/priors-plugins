@@ -116,7 +116,7 @@ Priorsを使う場合、読取・書込に必要な session / theme の確認方
 - 相談の問い・目的・条件、提案・未確認・進捗を同じメモへ。`replace`は全置換なので元の条件も書き戻す。版競合は再取得、未完了メモは捨てない。
 - 元の問いや条件が今後も役立つと分かった時点で理由とともに `remember` へ（確定・完了を待たない。最初から重要なら直接長期へ）。作業中はメモも維持。
 - 長期記憶と参照を残した完了メモは`delete`。作業メモ成功は長期保存の証明ではない。失敗しても作業を続ける。
-- 転送は`scripts/asset-transfer.js publish|fetch|resume`。失敗は未完了。
+- 転送は `scripts/asset-transfer.js publish|fetch|resume`。資格は `PRIORS_ASSET_TOKEN`。取得時は `fetch <asset_id> <destination> --sha256 <期待値>` で引き継ぎの値を照合できる。失敗の `stage` と `kind` を確認し、共有・取得の成功とは扱わない。
 - `fetch <asset_id> <destination>` は明示した保存先を使い、既存ファイルやシンボリックリンクを置き換えない。リモートのファイル名を保存先に使わない。
 - `resume <operation_id> <theme_id>` は成功済みreceiptも元ファイルを読み直して照合するため、再開・確認まで元ファイルを保持する。
 

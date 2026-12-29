@@ -57,9 +57,13 @@ node scripts/document-sync.js resolve --theme GEN --id <document-uuid> --repo <r
 IDかdocument keyをひとつ指定します。`source_match`、`older`、`newer`、`different`、`missing`、`no_source`のいずれかと、Priors本文SHA・version・audit noteを返します。`comparison_profile`はtupleの宣言値、`verified_comparison_profile`は一致を実際に確認した方式で、比較を確認できない`different`ではnullです。未証明の履歴は`different`となり、別のファイルは探索しません。`matches_priors_bytes`がtrueでなければローカルファイルとPriors本文は同一と扱いません。
 直近のsearch/read JSONを`--metadata`で渡す場合は、その応答の文書IDまたはkeyに一致する行だけを使い、追加のMCP呼出しをしません。結果の`metadata_origin`は`captured_metadata`となり、保存済み応答の利用は現在のPriors再確認・権限再認証を意味しません。省略時は通常のread由来として`live_read`を返します。
 
-### Asset 転送の再開
+### Asset 転送
 
-`asset-transfer.js fetch <asset_id> <destination>` は明示した保存先だけに取得します。既存ファイルやシンボリックリンクは置き換えず、保存先のベース名とAsset metadataのファイル名がWindows予約名なら停止します。
+接続先は `PRIORS_ASSET_ENDPOINT`、資格は `PRIORS_ASSET_TOKEN` に設定します。`asset-transfer.js --help` で引数の形を確認できます。
+Node 24.5 以降または 22.19 以降の対応版では、既存の CA に OS が信頼する CA を転送プロセス内で加えます。古い版で内部 CA が必要なら、Node 起動時に `NODE_EXTRA_CA_CERTS` を指定してください。
+取得時は、サーバーが返した原本の SHA-256 を照合します。旧サーバーで SHA-256 が未提供の場合も利用でき、`--sha256` を渡せば引き継ぎの期待値を照合できます。値が違う場合は保存前に停止します。
+
+`asset-transfer.js fetch <asset_id> <destination> [--sha256 <64桁の16進数>]` は明示した保存先だけに取得します。既存ファイルやシンボリックリンクは置き換えず、保存先のベース名とAsset metadataのファイル名がWindows予約名なら停止します。
 `asset-transfer.js resume <operation_id> <theme_id>` は、元と同じ接続先・Asset token・テーマ・ファイル名・内容でだけ再開します。
 成功済みreceiptを再表示する場合も元ファイルを読み直して照合するため、再開・確認まで元ファイルを保持してください。
 接続先は `?`・`#`・URL内の認証情報を含まないベースURLを指定してください。

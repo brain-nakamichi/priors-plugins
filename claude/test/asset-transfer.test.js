@@ -1,6 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const crypto = require('node:crypto');
+const https = require('node:https');
+const tls = require('node:tls');
+const {existsSync} = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -213,4 +217,185 @@ test('asset transfer never falls back to a client memory token', async () => {
   await fs.writeFile(source, 'token boundary\n');
   try { await assert.rejects(run(process.execPath, ['scripts/asset-transfer.js', 'publish', source, 'theme-test', 'op-token'], { cwd: path.resolve(__dirname, '..'), env }), /asset_transfer_config_missing/); }
   finally { await fs.rm(dir, { recursive: true, force: true }); }
+});
+
+const codexTransfer = [
+  '../../codex-plugins/priors/scripts/asset-transfer.js',
+  '../../codex/scripts/asset-transfer.js',
+].map(file => path.resolve(__dirname, file)).find(file => existsSync(file));
+const claudeTransfer = path.resolve(__dirname, '../scripts/asset-transfer.js');
+const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
+
+async function listenFixture(t, server) {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return server.address().port;
+}
+async function transferFixture(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'priors-asset-contract-'));
+  t.after(() => fs.rm(dir, {recursive:true, force:true}));
+  const env = {...process.env, PRIORS_ASSET_TOKEN:'fixture-claude', PRIORS_ASSET_TOKEN_CODEX:'fixture-codex',
+    PRIORS_ASSET_TRANSFER_STATE:path.join(dir, 'transfers.json')};
+  return {dir, env};
+}
+async function transferError(args, env) {
+  try { await run(process.execPath, args, {env}); }
+  catch (error) {
+    assert.equal(error.code, 1);
+    assert.equal(error.stdout, '');
+    assert.doesNotMatch(error.stderr, /fixture-claude|fixture-codex|127\.0\.0\.1|server-private-body|private-path/u);
+    return JSON.parse(error.stderr);
+  }
+  assert.fail('expected a failed transfer');
+}
+
+test('asset clients differ only by their credential name', async () => {
+  const claude = await fs.readFile(claudeTransfer, 'utf8');
+  const codex = await fs.readFile(codexTransfer, 'utf8');
+  assert.notEqual(claude, codex);
+  assert.equal(codex.replace("const TOKEN_ENV = 'PRIORS_ASSET_TOKEN_CODEX';", "const TOKEN_ENV = 'PRIORS_ASSET_TOKEN';"),
+    claude);
+});
+
+test('asset clients use their own credential even when both are present', async t => {
+  const {dir, env} = await transferFixture(t);
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(sha256(req.headers.authorization || ''));
+    req.resume();
+    res.setHeader('content-type', 'application/json');
+    res.end(req.url === '/begin' ? '{"upload_id":"u"}' : '{"state":"available","asset_id":"a"}');
+  });
+  env.PRIORS_ASSET_ENDPOINT = 'http://127.0.0.1:' + await listenFixture(t, server);
+  const source = path.join(dir, 'sample.txt');
+  await fs.writeFile(source, 'synthetic asset');
+  await run(process.execPath, [claudeTransfer, 'publish', source, 'theme', 'op-claude'], {env});
+  await run(process.execPath, [codexTransfer, 'publish', source, 'theme', 'op-codex'], {env});
+  assert.deepEqual(seen, ['fixture-claude','fixture-claude','fixture-codex','fixture-codex'].map(v => sha256('Bearer ' + v)));
+  for (const [script, name] of [[claudeTransfer,'PRIORS_ASSET_TOKEN'], [codexTransfer,'PRIORS_ASSET_TOKEN_CODEX']]) {
+    const result = await transferError([script,'fetch','a',path.join(dir,'missing.txt')], {...env, [name]:''});
+    assert.deepEqual([result.error,result.stage,result.kind], ['asset_transfer_config_missing','config','configuration']);
+    assert.ok(result.hint.endsWith(name + '.'));
+  }
+  assert.equal(seen.length, 4);
+});
+
+test('asset help and wrong argument shapes display the three usages without connecting', async t => {
+  const {dir,env} = await transferFixture(t);
+  for (const args of [['--help'], ['fetch','a',path.join(dir,'out'),'--sha256','abcd'], ['publish','only-path']]) {
+    const result = await transferError([claudeTransfer,...args], env);
+    assert.deepEqual([result.error,result.stage,result.kind], ['usage','arguments','input']);
+    assert.deepEqual(result.usage.map(line => line.split(' ')[1]), ['publish','fetch','resume']);
+  }
+});
+
+test('asset receipt verifies server and caller SHA-256 before creating files, including with an old server', async t => {
+  const {dir,env} = await transferFixture(t);
+  const original = Buffer.from('abc');
+  let body = original;
+  let hashField = {content_hash:sha256(original)};
+  const server = http.createServer((req,res) => {
+    if (req.url.endsWith('/status')) res.end(JSON.stringify({state:'available', byte_size:body.length, ...hashField}));
+    else res.end(body);
+  });
+  env.PRIORS_ASSET_ENDPOINT = 'http://127.0.0.1:' + await listenFixture(t, server);
+  for (const [label, serverHash, payload, expected, usable] of [
+    ['both',true,original,sha256(original).toUpperCase(),true],
+    ['new-server',true,original,null,true],
+    ['old-server',false,original,null,true],
+    ['old-with-pin',false,original,sha256(original),true],
+    ['corrupt-server',true,Buffer.from('abd'),null,false],
+    ['corrupt-old',false,Buffer.from('abd'),sha256(original),false],
+    ['wrong-pin',true,original,sha256('wrong'),false],
+  ]) {
+    hashField = serverHash ? {content_hash:sha256(original)} : {};
+    body = payload;
+    const target = path.join(dir,label + '.txt');
+    const args = [claudeTransfer,'fetch','a',target,...(expected ? ['--sha256',expected] : [])];
+    if (usable) {
+      const value = JSON.parse((await run(process.execPath,args,{env})).stdout);
+      assert.equal(value.sha256, sha256(payload));
+      assert.deepEqual(await fs.readFile(target), payload);
+    } else {
+      const failure = await transferError(args,env);
+      assert.deepEqual([failure.error,failure.stage,failure.kind], ['asset_hash_mismatch','verify','integrity']);
+      await assert.rejects(fs.lstat(target), {code:'ENOENT'});
+    }
+  }
+});
+
+test('asset failures identify network, HTTP and saving stages without leaking private data', async t => {
+  const {dir,env} = await transferFixture(t);
+  const target = path.join(dir,'out.txt');
+  // A fixture bound to the wrong protocol reliably produces a closed connection.
+  const net = require('node:net');
+  const dead = net.createServer(socket => socket.destroy());
+  env.PRIORS_ASSET_ENDPOINT = 'http://127.0.0.1:' + await listenFixture(t,dead) + '/private-path';
+  const network = await transferError([claudeTransfer,'fetch','a',target],env);
+  assert.deepEqual([network.error,network.stage,network.kind], ['asset_transfer_failed','status','network']);
+  let rejectContent = true;
+  const server = http.createServer((req,res) => {
+    if (req.url.endsWith('/status')) {
+      res.end(JSON.stringify({state:'available',byte_size:3}));
+    } else if (rejectContent) {
+      res.writeHead(403);
+      res.end('server-private-body');
+    } else {
+      res.end('abc');
+    }
+  });
+  env.PRIORS_ASSET_ENDPOINT = 'http://127.0.0.1:' + await listenFixture(t,server) + '/private-path';
+  const httpError = await transferError([claudeTransfer,'fetch','a',target],env);
+  assert.deepEqual([httpError.error,httpError.stage,httpError.kind], ['asset_http_403','content','http']);
+  rejectContent = false;
+  // Simulate a permission error at the write boundary, independent of host ACLs.
+  const preload = path.join(dir,'deny.cjs');
+  await fs.writeFile(preload, "require('node:fs').promises.mkdir = async () => { throw Object.assign(new Error('private-path'), {code:'EACCES'}); };");
+  const fileError = await transferError(['--require',preload,claudeTransfer,'fetch','a',target],env);
+  assert.deepEqual([fileError.error,fileError.stage,fileError.kind,fileError.node_code],
+    ['asset_destination_write_failed','save','file_write','EACCES']);
+  await assert.rejects(fs.lstat(target),{code:'ENOENT'});
+});
+
+test('asset TLS rejects an untrusted CA and adds the OS CA source to Node defaults', async t => {
+  const {dir,env} = await transferFixture(t);
+  const key = path.join(dir,'key.pem');
+  const certificate = path.join(dir,'certificate.pem');
+  const openssl = process.env.PRIORS_TEST_OPENSSL || 'openssl';
+  try {
+    await run(openssl,['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=127.0.0.1',
+      '-addext','subjectAltName=IP:127.0.0.1','-keyout',key,'-out',certificate]);
+  } catch (error) {
+    if (error.code === 'ENOENT') { t.skip('OpenSSL unavailable for the synthetic loopback certificate'); return; }
+    throw error;
+  }
+  delete env.NODE_OPTIONS;
+  delete env.NODE_USE_SYSTEM_CA;
+  delete env.NODE_EXTRA_CA_CERTS;
+  const server = https.createServer({key:await fs.readFile(key),cert:await fs.readFile(certificate)},(req,res) => {
+    if (req.url.endsWith('/status')) res.end(JSON.stringify({state:'available',byte_size:3,content_hash:sha256('abc')}));
+    else res.end('abc');
+  });
+  env.PRIORS_ASSET_ENDPOINT = 'https://127.0.0.1:' + await listenFixture(t,server);
+  const target = path.join(dir,'trusted.txt');
+  const error = await transferError([claudeTransfer,'fetch','a',target],env);
+  assert.deepEqual([error.error,error.stage,error.kind],['asset_transfer_failed','status','certificate']);
+  assert.match(error.hint,/OS CA trust/);
+  await assert.rejects(fs.lstat(target),{code:'ENOENT'});
+  if (typeof tls.setDefaultCACertificates !== 'function') return;
+
+  // Replace only the test process's OS CA source. Real TLS still verifies the peer.
+  const preload = path.join(dir,'ca-source.cjs');
+  await fs.writeFile(preload, [
+    "const tls = require('node:tls');",
+    "const get = tls.getCACertificates;",
+    "const set = tls.setDefaultCACertificates;",
+    "tls.getCACertificates = type => type === 'system' ? [require('node:fs').readFileSync(process.env.FIXTURE_CA, 'utf8')] : get(type);",
+    "tls.setDefaultCACertificates = certs => { if (get('default').some(ca => !certs.includes(ca))) throw new Error('default CA lost'); set(certs); };",
+  ].join('\n'));
+  await run(process.execPath,['--require',preload,claudeTransfer,'fetch','a',target],{env:{...env,FIXTURE_CA:certificate}});
+  assert.equal(await fs.readFile(target,'utf8'),'abc');
 });
