@@ -6,6 +6,18 @@ const REF = /^(?:[A-Z][A-Z0-9]{1,7}-(?:c|w)?[0-9]+|[0-9a-f-]{36})@[1-9][0-9]{0,9
 const CANDIDATE = /^pc-[0-9a-f]{12}(?:-[0-9a-f]{8})?-[a-z-]{1,120}$/;
 const CATEGORIES = ['remember-candidate','continuing-request-candidate','unresolved-candidate','work-item-candidate','hold-candidate'];
 const LIMIT = 256, MAX_BYTES = 262144, TTL = 7 * 86400000;
+const RETRY_DELAYS_MS = [5, 10, 20];
+const RETRY_WAIT = new Int32Array(new SharedArrayBuffer(4));
+function retryFileOperation(operation, acquiringLock = false) {
+  for (let attempt = 0; ; attempt++) {
+    try { return operation(); }
+    catch (error) {
+      if (attempt === RETRY_DELAYS_MS.length ||
+        !(error?.code === 'EPERM' || error?.code === 'EBUSY' || (acquiringLock && error?.code === 'EEXIST'))) throw error;
+      Atomics.wait(RETRY_WAIT, 0, 0, RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
 function statePath(client, env) {
   const override=client==='codex'?env.PRIORS_CODEX_HOOK_STATE_FILE:env.PRIORS_DECISION_AUDIT_FILE;
   if(override)return path.resolve(override)+'.compact.json';
@@ -24,11 +36,14 @@ function validState(s) {
     keys(x,['session','at','active','pending']) && UUID.test(x.session) && Number.isFinite(x.at) && validPeriod(x.active) &&
     (x.pending === null || validPeriod(x.pending) && Number.isFinite(x.pending.end)));
 }
-function change(client, session, env, action, now = Date.now()) {
+function change(client, session, env, action) {
   if (!['claude','codex'].includes(client) || !UUID.test(session || '')) return null;
   const file = statePath(client, env), lock = file + '.lock', tmp = file + '.' + crypto.randomBytes(6).toString('hex'); let held = false;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); fs.mkdirSync(lock); held = true;
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    retryFileOperation(() => fs.mkdirSync(lock), true);
+    held = true;
+    const now = Date.now();
     let state = { schema: 1, sessions: [] };
     if (fs.existsSync(file)) {
       const stat = fs.lstatSync(file); if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_BYTES) return null;
@@ -39,9 +54,11 @@ function change(client, session, env, action, now = Date.now()) {
     if (!s) { if (state.sessions.length === 16) return null; s = { session, at: now, active: empty(now), pending: null }; state.sessions.push(s); }
     s.at = now; const result = action(s, now);
     const text = JSON.stringify(state); if (!validState(state) || Buffer.byteLength(text) > MAX_BYTES) return null;
-    fs.writeFileSync(tmp, text + '\n', { encoding: 'utf8', flag: 'wx', mode: 0o600 }); fs.renameSync(tmp, file);
+    fs.writeFileSync(tmp, text + '\n', { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    // Retry the same atomic commit. Never replay the action or emit a notice on a failed commit.
+    retryFileOperation(() => fs.renameSync(tmp, file));
     return result;
-  } catch { return null; } finally { try { fs.unlinkSync(tmp); } catch {} if (held) try { fs.rmdirSync(lock); } catch {} }
+  } catch { return null; } finally { try { fs.unlinkSync(tmp); } catch {} if (held) try { retryFileOperation(() => fs.rmdirSync(lock)); } catch {} }
 }
 function recordCandidate(client, session, candidate, env = process.env) {
   if (!CANDIDATE.test(candidate?.id || '') || !Array.isArray(candidate.categories)) return null;

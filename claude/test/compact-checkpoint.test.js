@@ -4,6 +4,54 @@ const core=require('../hooks/compact-checkpoint.js');
 const session='11111111-1111-4111-8111-111111111111', other='22222222-2222-4222-8222-222222222222';
 const id='pc-123456abcdef-11111111-remember-candidate';
 function fixture(t){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'priors-compact-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));return {PLUGIN_DATA:dir};}
+function injectFilesystemErrors(t, name, matches, codes) {
+  const original = fs[name];
+  const attempts = t.mock.method(fs, name, function (...args) {
+    if (matches(...args) && codes.length) {
+      throw Object.assign(new Error('synthetic checkpoint error'), { code: codes.shift() });
+    }
+    return original.apply(this, args);
+  });
+  return attempts.mock;
+}
+
+test('checkpoint retries a contested lock and transient commits without duplicating a notice', t => {
+  const env = fixture(t);
+  const file = core.statePath('claude', env);
+  const lock = file + '.lock';
+  const lockErrors = ['EEXIST'];
+  const renameErrors = ['EPERM', 'EBUSY'];
+  const cleanupErrors = ['EPERM'];
+  injectFilesystemErrors(t, 'mkdirSync', p => p === lock, lockErrors);
+  const rename = injectFilesystemErrors(t, 'renameSync', (_src, dest) => dest === file, renameErrors);
+  injectFilesystemErrors(t, 'rmdirSync', p => p === lock, cleanupErrors);
+  core.recordCandidate('claude', session, { id, categories: ['remember-candidate'] }, env);
+  assert.deepEqual([lockErrors, renameErrors, cleanupErrors], [[], [], []]);
+  assert.equal(rename.callCount(), 3);
+  assert.equal(new Set(rename.calls.map(call => call.arguments[0])).size, 1);
+  assert.equal(fs.existsSync(lock), false);
+  core.preCompact('claude', session, env);
+  assert.match(core.afterCompact('claude', session, env), /候補 1 件/);
+  assert.equal(core.afterCompact('claude', session, env), null);
+});
+
+test('checkpoint abandons a persistently blocked commit without delivering its notice', t => {
+  const env = fixture(t);
+  const file = core.statePath('claude', env);
+  core.recordCandidate('claude', session, { id, categories: ['remember-candidate'] }, env);
+  core.preCompact('claude', session, env);
+  const before = fs.readFileSync(file, 'utf8');
+  const rename = injectFilesystemErrors(t, 'renameSync', (_src, dest) => dest === file,
+    ['EPERM', 'EPERM', 'EPERM', 'EPERM', 'EPERM']);
+  assert.equal(core.afterCompact('claude', session, env), null);
+  assert.equal(rename.callCount(), 4);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.equal(fs.existsSync(file + '.lock'), false);
+  rename.restore();
+  assert.match(core.afterCompact('claude', session, env), /候補 1 件/);
+  assert.equal(core.afterCompact('claude', session, env), null);
+});
+
 for(const client of ['claude','codex']) {
  test(`${client}: empty and repeated compact notifications stay silent`,t=>{const env=fixture(t);core.preCompact(client,session,env);assert.equal(core.afterCompact(client,session,env),null);assert.equal(core.afterCompact(client,session,env),null);});
  test(`${client}: only the preceding interval; receipt acknowledgement and once-only delivery`,t=>{
