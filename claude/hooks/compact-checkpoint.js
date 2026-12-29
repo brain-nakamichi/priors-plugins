@@ -63,6 +63,11 @@ function recordSave(client, session, ids, acknowledged = [], env = process.env) 
 }
 function preCompact(client, session, env = process.env, pendingIds) {
   return change(client, session, env, (s, at) => {
+    // CLAUDE_ONLY_BEGIN
+    if (typeof pendingIds === 'function') {
+      for (const period of [s.active, s.pending].filter(Boolean)) period.candidates = period.candidates.filter(pendingIds);
+    }
+    // CLAUDE_ONLY_END
     if(Array.isArray(pendingIds))for(const p of [s.active,s.pending].filter(Boolean))p.candidates=p.candidates.filter(c=>pendingIds.includes(c.id));
     // Repeated/cancelled PreCompact must not discard an undelivered interval.
     if (s.pending) {
@@ -77,9 +82,16 @@ function preCompact(client, session, env = process.env, pendingIds) {
   });
 }
 function afterCompact(client, session, env = process.env) {
+  // CLAUDE_ONLY_BEGIN
+  // The Claude adapter can reconcile a period sealed before the plugin update.
+  const keepCandidate = arguments[3];
+  // CLAUDE_ONLY_END
   return change(client, session, env, s => {
     const p = s.pending; if (!p) return null;
     s.pending = null; // At most once. A crash after commit may lose a notice, never force another turn.
+    // CLAUDE_ONLY_BEGIN
+    if (typeof keepCandidate === 'function') p.candidates = p.candidates.filter(keepCandidate);
+    // CLAUDE_ONLY_END
     if (!p.candidates.length && !p.saves.length && !p.overflow) return null;
     const categories = [...new Set(p.candidates.flatMap(c => c.categories))].join(' / ');
     const refs = p.saves.slice(0, 12).map(s => s.id).join(', ');

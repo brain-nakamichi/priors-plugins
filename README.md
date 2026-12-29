@@ -35,7 +35,7 @@ codex.cmd plugin add priors-hooks@priors
 
 ## 配布版
 
-- Claude plugin: 0.1.90
+- Claude plugin: 0.1.91
 - Codex plugin（本体）: 0.1.85
 - Codex hooks（`priors-hooks`）: 0.1.4
 

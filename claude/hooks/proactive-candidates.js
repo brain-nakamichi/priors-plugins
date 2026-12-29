@@ -68,14 +68,23 @@ function recordProactiveCandidate({ promptHash, signals, confidence = 'low', tur
   return { file, event };
 }
 
+function readProactiveCandidates(env = process.env) {
+  return readJsonLines(candidatePath(env)).filter(event => event?.schema === 'priors.proactive-candidate.v1');
+}
+
+function isPendingProactiveCandidate(event, cutoff = Date.now() - MAX_AGE_MS) {
+  const timestamp = Date.parse(event.recorded_at || '');
+  return Number.isFinite(timestamp) && timestamp >= cutoff && !event.reviewed_at;
+}
+
 function pendingProactiveCandidates(env = process.env) {
-  const file = candidatePath(env);
   const cutoff = Date.now() - MAX_AGE_MS;
-  return readJsonLines(file).filter((event) => {
-    if (event?.schema !== 'priors.proactive-candidate.v1') return false;
-    const timestamp = Date.parse(event.recorded_at || '');
-    return Number.isFinite(timestamp) && timestamp >= cutoff && !event.reviewed_at;
-  });
+  return readProactiveCandidates(env).filter(event => isPendingProactiveCandidate(event, cutoff));
+}
+
+function isLowHoldOnly({ confidence, categories }) {
+  return confidence === 'low' && Array.isArray(categories) && categories.includes('hold-candidate')
+    && categories.every(category => category === 'hold-candidate' || category === 'recall-likely');
 }
 
 function acknowledgeProactiveCandidates(decision, env = process.env, turnId) {
@@ -518,6 +527,7 @@ function summarizeProactiveCandidates(env = process.env, opts = {}) {
   const scoped = Object.hasOwn(opts, 'turnId');
   for (const event of pendingProactiveCandidates(env)) {
     if (scoped && event.turn_id && event.turn_id !== opts.turnId) continue;
+    if (opts.reviewOnly && isLowHoldOnly(event)) continue;
     summary.total += 1;
     if (event.confidence === 'high') summary.high_confidence += 1;
     for (const category of event.categories || []) {
@@ -550,6 +560,9 @@ function listProactiveCandidates(env = process.env) {
 
 module.exports = {
   candidatePath,
+  readProactiveCandidates,
+  isPendingProactiveCandidate,
+  isLowHoldOnly,
   recordProactiveCandidate,
   pendingProactiveCandidates,
   summarizeProactiveCandidates,

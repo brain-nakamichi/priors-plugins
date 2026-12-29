@@ -9,6 +9,8 @@ const { spawnSync } = require('node:child_process');
 const root = path.join(__dirname, '..');
 const signals = require('../hooks/retention-signals.js');
 const candidates = require('../hooks/proactive-candidates.js');
+const checkpoint = require('../hooks/compact-checkpoint.js');
+const compact = require('../hooks/compact.js');
 const codexRoot = fs.existsSync(path.join(root, '../codex-hooks'))
   ? path.join(root, '../codex-hooks') : path.join(root, '../codex-plugins/priors-hooks');
 const codex = require(path.join(codexRoot, 'hooks/retention-runtime.js'));
@@ -88,6 +90,108 @@ test('Claude hold is excluded for secret-like input, harness and subagent proven
     if (fs.existsSync(x.env.PRIORS_PROACTIVE_CANDIDATE_FILE))
       assert.doesNotMatch(fs.readFileSync(x.env.PRIORS_PROACTIVE_CANDIDATE_FILE, 'utf8'), /sk-proj|clearlyfake/);
   }
+});
+
+const lowHoldPrompt = '地図の方式はどうですか';
+const compactEvent = hook_event_name => ({ hook_event_name, session_id: sid, source: 'compact' });
+
+function submitCandidate(text, env) {
+  const output = claude('user-prompt-submit.js', { session_id: sid, prompt: text }, env);
+  return output.hookSpecificOutput.additionalContext;
+}
+
+test('Claude low hold keeps its cue, ledger entry and save binding without review reminders', t => {
+  const { env } = fixture(t);
+  const hint = submitCandidate(lowHoldPrompt, env);
+  const [candidate] = candidates.pendingProactiveCandidates(env);
+  assert.equal(candidate.confidence, 'low');
+  assert.deepEqual(candidate.categories, ['hold-candidate']);
+  assert.match(hint, /控え候補:/);
+  assert.ok(hint.includes(candidate.candidate_id));
+  assert.doesNotMatch(hint, /--decision skip/);
+  assert.equal(claude('conversation-end.js', { session_id: sid }, env), null);
+  compact.handle(compactEvent('PreCompact'), env);
+  assert.equal(compact.handle(compactEvent('SessionStart'), env), null);
+  claude('post-tool-save.js', {
+    session_id: sid,
+    hook_event_name: 'PostToolUse',
+    tool_name: 'mcp__priors__remember',
+    tool_input: { candidate_id: candidate.candidate_id },
+    tool_response: {
+      operation: 'remember',
+      outcome_code: 'recorded',
+      resource_ids: [{ role: 'primary', id: 'ZZ-1', version: 1 }],
+      candidate_receipts: [{ candidate_id: candidate.candidate_id, resource_ids: ['ZZ-1@1'] }],
+    },
+  }, env);
+  assert.equal(candidates.pendingProactiveCandidates(env).length, 0);
+});
+
+test('Claude still reviews high hold and mixed save candidates, while excluding low hold from mixed counts', t => {
+  const { env } = fixture(t);
+  const highHint = submitCandidate('改善案ありますか', env);
+  const [high] = candidates.pendingProactiveCandidates(env);
+  assert.equal(high.confidence, 'high');
+  assert.match(highHint, /--decision skip/);
+  const record = (digit, signals) => candidates.recordProactiveCandidate({
+    promptHash: digit.repeat(64), signals, confidence: 'low', turnId: high.turn_id,
+  }, env);
+  const low = record('a', ['recall-likely', 'hold-candidate']).event;
+  const mixed = record('b', ['hold-candidate', 'remember-candidate']).event;
+  assert.equal(low.confidence, mixed.confidence);
+  const stopText = claude('conversation-end.js', { session_id: sid }, env).hookSpecificOutput.additionalContext;
+  assert.match(stopText, /未処理候補 2 件/);
+  assert.match(stopText, /未処理の控え候補 2 件/);
+  checkpoint.recordCandidate('claude', sid, { id: mixed.candidate_id, categories: mixed.categories }, env);
+  compact.handle(compactEvent('PreCompact'), env);
+  assert.match(compact.handle(compactEvent('SessionStart'), env).hookSpecificOutput.additionalContext, /未確認候補 2 件/);
+});
+
+test('Claude low hold does not displace reviewable checkpoint candidates at the limit', t => {
+  const { env } = fixture(t);
+  for (let i = 0; i < checkpoint.LIMIT - 1; i++) {
+    const id = `pc-${i.toString(16).padStart(12, '0')}-remember-candidate`;
+    checkpoint.recordCandidate('claude', sid, { id, categories: ['remember-candidate'] }, env);
+  }
+  submitCandidate(lowHoldPrompt, env);
+  submitCandidate('改善案ありますか', env);
+  const entries = candidates.pendingProactiveCandidates(env);
+  const { active } = JSON.parse(fs.readFileSync(checkpoint.statePath('claude', env), 'utf8')).sessions[0];
+  assert.equal(active.candidates.length, checkpoint.LIMIT);
+  assert.equal(active.overflow, 0);
+  assert.equal(active.candidates.at(-1).id, entries[1].candidate_id);
+  assert.ok(!active.candidates.some(row => row.id === entries[0].candidate_id));
+});
+
+test('Claude legacy compact state suppresses matched low hold and keeps only already compacted unmatched hold', t => {
+  for (const phase of ['active', 'pending']) {
+    const { env } = fixture(t);
+    const hold = ['hold-candidate'];
+    const { event } = candidates.recordProactiveCandidate({
+      promptHash: 'a'.repeat(64), signals: hold, confidence: 'low', turnId: crypto.randomUUID(),
+    }, env);
+    checkpoint.recordCandidate('claude', sid, { id: event.candidate_id, categories: hold }, env);
+    checkpoint.recordCandidate('claude', sid, { id: 'pc-bbbbbbbbbbbb-hold-candidate', categories: hold }, env);
+    if (phase === 'pending') {
+      checkpoint.preCompact('claude', sid, env);
+      const notice = compact.handle(compactEvent('SessionStart'), env).hookSpecificOutput.additionalContext;
+      assert.match(notice, /未確認候補 1 件（hold-candidate）/);
+    } else {
+      compact.handle(compactEvent('PreCompact'), env);
+      const { pending } = JSON.parse(fs.readFileSync(checkpoint.statePath('claude', env), 'utf8')).sessions[0];
+      assert.deepEqual(pending.candidates, []);
+    }
+    assert.equal(compact.handle(compactEvent('SessionStart'), env), null);
+  }
+});
+
+test('Claude low hold can still be resolved by an explicit skip', t => {
+  const { env } = fixture(t);
+  submitCandidate(lowHoldPrompt, env);
+  const [candidate] = candidates.pendingProactiveCandidates(env);
+  claude('record-decision.js', {}, env, ['--decision', 'skip', '--client', 'claude', '--phase', 'conversation-end', '--turn-id', candidate.turn_id]);
+  assert.equal(candidates.pendingProactiveCandidates(env).length, 0);
+  assert.match(fs.readFileSync(env.PRIORS_PROACTIVE_CANDIDATE_FILE, 'utf8'), /"review_decision":"skip"/);
 });
 
 test('hold confidence cannot itself trigger Claude autoRecall', t => {

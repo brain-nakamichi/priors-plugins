@@ -76,7 +76,7 @@ try {
   }
   // Remind only about this turn's candidates (and unscoped legacy ones); earlier turns' leftovers are not
   // re-announced every turn (87126666).
-  const refreshedSummary = summarizeProactiveCandidates(process.env, { turnId: turnState.turn_id });
+  const refreshedSummary = summarizeProactiveCandidates(process.env, { turnId: turnState.turn_id, reviewOnly: true });
   const rememberReady = pendingRememberCandidates().length;
   const workReady = pendingWorkItemCandidates().length;
   const checkpointReady = pendingCheckpointCandidates().length;
