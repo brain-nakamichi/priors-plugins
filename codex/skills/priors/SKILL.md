@@ -24,6 +24,7 @@ Use the Priors MCP server when prior project decisions, design notes, or handoff
 
 - **参照**　過去の数値・一覧・比較が今回の回答や判断を左右し、手元に足りないときは、通常の recall に加えて、対象テーマの表を `table_memory_table` の `find_tables` で題名や概要から探す。該当する固定版の値を `table_memory_search` の `filter` または `table_memory_cell` の `get` で確認し、回答に使った表と版を示す。
 - **作成**　run ごとの指標、製品ごとの設定、評価の版ごとの件数など、同じ型の値が繰り返し出て後で参照するなら表を検討する。用途の同じ表を先に検索して、あれば `table_memory_row` で行を足す。別用途の表が必要なら、`table_memory_class` で列型を用意し `table_memory_table` で作る。
+- **まとめて書く・新しい順に読む**　表の create は初期行も rows で渡せる。append はまとめて行い表の版を節約する。1表の固定版を列指定なしで探すなら filter の text_query（text 列のみ、matched_column_ids に一致列）、最後に足した行から読むなら row/get または filter の order=newest。同じ条件で cursor を続ける。容量拒否は reason・current・limit・hint、現行の表は get の live_rows・live_row_limit を確認する。
 - **最初の表**　表を持つテーマはアーカイブ・書き出しができなくなる（段 1b 未実装）。対象テーマに生きている表が既にあると確認できなければ、この影響を説明して利用者の確認を得てからクラスや表を作る。用途を絞った検索の空振りは表が無い証拠にしない。必要なら `find_tables` を query なしで使い、失敗・権限拒否・不明は未確認として扱う。確認済みの既存表への追加・更新や、既に表を持つテーマへの新表の作成は、通常の認可内で AI が判断できる。
 - **書き込み先**　表を書くときは、そのテーマの `resolved_session_id` を使う。まだ持っていないときと `theme_switch_required` が返ったときだけ、`session_id` を付けずに `context_open(theme)` で開き、返った `resolved_session_id` で書く（再送する）。ほかのテーマの書き込みには、元の `session_id` を使い続ける。 主テーマと異なる表へ書く場合は、表のセッションを開く手順とは別に、この手順書のテーマをまたぐ書き込みの同意条件を満たす。
 - **編集**　新しい回の値は行として追加し、同じ回の途中経過や訂正は現在版を読み直して更新する。途中は `draft`、揃ったら `final`。空・ゼロ・未設定を区別する。版競合では再取得して判断し、成功応答の表 ID と版で確認する。記憶から転記するときは `origin=memory` と固定版 `sources` を使う。
