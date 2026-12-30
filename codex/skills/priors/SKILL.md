@@ -18,6 +18,10 @@ Priors keeps you from repeating the same investigation or explanation, from maki
 
 Use the Priors MCP server when prior project decisions, design notes, or handoffs would help.
 
+## File transfer
+
+Use `scripts/asset-transfer.js publish|fetch|resume` with the dedicated `PRIORS_ASSET_TOKEN`. Follow the server's limit. On-premises administrators can raise it to 25,000,000 bytes. Older servers accept up to 4,500,000 bytes. Confirm the theme and sharing scope, then wait for the scanner and save result before sharing the URL. Send only the relevant file. Never send original materials, secret-bearing logs, or whole folders indiscriminately.
+
 ## 表の記憶
 
 道具の一覧に表の道具があり、対象が権限のある個人テーマの場合に使う。一覧に無い場合は何もしない。書込みは公開されている操作と既存の認可に従う。テーマや対象が曖昧なら確認する。

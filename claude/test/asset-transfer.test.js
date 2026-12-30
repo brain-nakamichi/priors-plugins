@@ -12,6 +12,8 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { safeName, mediaType, MAX_BYTES } = require('../scripts/asset-transfer.js');
 const run = promisify(execFile);
+const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name])=>!/^PRIORS_/iu.test(name)));
+
 
 test('asset transfer keeps safe filenames and known media types', () => {
   assert.equal(safeName('folder/report.md'), 'report.md');
@@ -37,7 +39,7 @@ test('asset transfer publish/fetch roundtrip preserves bytes', async () => {
   const source = path.join(dir, 'probe.md'); const target = path.join(dir, 'download.md'); const state = path.join(dir, 'state.json');
   await fs.writeFile(source, Buffer.from('roundtrip\n', 'utf8'));
   const port = server.address().port;
-  const env = { ...process.env, PRIORS_ASSET_ENDPOINT: `http://127.0.0.1:${port}`, PRIORS_ASSET_TOKEN: 'test-token', PRIORS_ASSET_TRANSFER_STATE: state };
+  const env = { ...cleanEnv(), PRIORS_ASSET_ENDPOINT: `http://127.0.0.1:${port}`, PRIORS_ASSET_TOKEN: 'test-token', PRIORS_ASSET_TRANSFER_STATE: state };
   try {
     const sent=await run(process.execPath, ['scripts/asset-transfer.js', 'publish', source, 'theme-test', 'op-test'], { cwd: path.resolve(__dirname, '..'), env });
     assert.equal(JSON.parse(sent.stdout).detail_url, 'http://127.0.0.1:'+port+'/#/assets/'+assetId);
@@ -55,7 +57,7 @@ test('asset fetch requires an explicit destination and refuses existing paths be
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'priors-asset-fetch-path-'));
   const existing = path.join(dir, 'existing.md'); const state = path.join(dir, 'state.json');
   await fs.writeFile(existing, 'keep this file');
-  const env = { ...process.env, PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:' + server.address().port, PRIORS_ASSET_TOKEN: 'fetch-token', PRIORS_ASSET_TRANSFER_STATE: state };
+  const env = { ...cleanEnv(), PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:' + server.address().port, PRIORS_ASSET_TOKEN: 'fetch-token', PRIORS_ASSET_TRANSFER_STATE: state };
   const fetch = (args) => run(process.execPath, ['scripts/asset-transfer.js', 'fetch', 'asset-fetch', ...args], { cwd: path.resolve(__dirname, '..'), env });
   try {
     await assert.rejects(fetch([]), /asset_destination_required/);
@@ -92,7 +94,7 @@ test('asset fetch rejects Windows reserved metadata names before downloading con
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'priors-asset-reserved-'));
-  const env = { ...process.env, PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:' + server.address().port, PRIORS_ASSET_TOKEN: 'fetch-token', PRIORS_ASSET_TRANSFER_STATE: path.join(dir, 'state.json') };
+  const env = { ...cleanEnv(), PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:' + server.address().port, PRIORS_ASSET_TOKEN: 'fetch-token', PRIORS_ASSET_TRANSFER_STATE: path.join(dir, 'state.json') };
   try {
     for (let index = 0; index < reserved.length; index++) {
       filename = reserved[index];
@@ -123,7 +125,7 @@ test('asset fetch exclusively installs output and removes its temp file after a 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'priors-asset-race-'));
   target = path.join(dir, 'download.md');
-  const env = { ...process.env, PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:' + server.address().port, PRIORS_ASSET_TOKEN: 'fetch-token', PRIORS_ASSET_TRANSFER_STATE: path.join(dir, 'state.json') };
+  const env = { ...cleanEnv(), PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:' + server.address().port, PRIORS_ASSET_TOKEN: 'fetch-token', PRIORS_ASSET_TRANSFER_STATE: path.join(dir, 'state.json') };
   try {
     await assert.rejects(run(process.execPath, ['scripts/asset-transfer.js', 'fetch', 'asset-race', target], { cwd: path.resolve(__dirname, '..'), env }), /asset_destination_exists/);
     assert.equal(await fs.readFile(target, 'utf8'), 'raced-in file');
@@ -141,7 +143,7 @@ test('asset transfer does not mark a failed scan as available', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'priors-asset-failed-'));
   const source = path.join(dir, 'probe.md'); const state = path.join(dir, 'state.json');
   await fs.writeFile(source, Buffer.from('blocked\n', 'utf8'));
-  const env = { ...process.env, PRIORS_ASSET_ENDPOINT: `http://127.0.0.1:${server.address().port}`, PRIORS_ASSET_TOKEN: 'test-token', PRIORS_ASSET_TRANSFER_STATE: state };
+  const env = { ...cleanEnv(), PRIORS_ASSET_ENDPOINT: `http://127.0.0.1:${server.address().port}`, PRIORS_ASSET_TOKEN: 'test-token', PRIORS_ASSET_TRANSFER_STATE: state };
   try {
     await assert.rejects(run(process.execPath, ['scripts/asset-transfer.js', 'publish', source, 'theme-test', 'op-failed'], { cwd: path.resolve(__dirname, '..'), env }), /asset_not_available/);
     const saved = JSON.parse(await fs.readFile(state, 'utf8'));
@@ -169,7 +171,7 @@ test('asset transfer replay and resume require the original scope and payload', 
   const source = path.join(dir, 'original.md'); const renamed = path.join(dir, 'renamed.md'); const state = path.join(dir, 'state.json');
   await fs.writeFile(source, 'same bytes\n'); await fs.writeFile(renamed, 'same bytes\n');
   const endpoint = `http://127.0.0.1:${server.address().port}`;
-  const env = { ...process.env, PRIORS_ASSET_ENDPOINT: endpoint, PRIORS_ASSET_TOKEN: 'binding-token-a', PRIORS_ASSET_TRANSFER_STATE: state };
+  const env = { ...cleanEnv(), PRIORS_ASSET_ENDPOINT: endpoint, PRIORS_ASSET_TOKEN: 'binding-token-a', PRIORS_ASSET_TRANSFER_STATE: state };
   const publish = (file, theme, token = 'binding-token-a', target = endpoint) => run(process.execPath,
     ['scripts/asset-transfer.js', 'publish', file, theme, 'op-bound'], { cwd: path.resolve(__dirname, '..'), env: { ...env, PRIORS_ASSET_TOKEN: token, PRIORS_ASSET_ENDPOINT: target } });
   const resume = (theme, token = 'binding-token-a', target = endpoint) => run(process.execPath,
@@ -207,13 +209,13 @@ test('asset transfer refuses legacy unbound state rows', async () => {
   const source = path.join(dir, 'probe.md'); const state = path.join(dir, 'state.json');
   await fs.writeFile(source, 'legacy\n');
   await fs.writeFile(state, JSON.stringify({ old: { operation_id: 'old', stage: 'available', sha256: 'anything', local_path: source } }));
-  const env = { ...process.env, PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:1', PRIORS_ASSET_TOKEN: 'legacy-test', PRIORS_ASSET_TRANSFER_STATE: state };
+  const env = { ...cleanEnv(), PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:1', PRIORS_ASSET_TOKEN: 'legacy-test', PRIORS_ASSET_TRANSFER_STATE: state };
   try { await assert.rejects(run(process.execPath, ['scripts/asset-transfer.js', 'publish', source, 'theme-test', 'old'], { cwd: path.resolve(__dirname, '..'), env }), /asset_transfer_legacy_binding_missing/); }
   finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
 
 test('asset transfer never falls back to a client memory token', async () => {
-  const env = { ...process.env, PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:1', PRIORS_ASSET_TOKEN: '', PRIORS_TOKEN_CLAUDE_V1: 'client-token', PRIORS_TOKEN_CODEX_V1: 'other-client-token' };
+  const env = { ...cleanEnv(), PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:1', PRIORS_ASSET_TOKEN: '', PRIORS_TOKEN_CLAUDE_V1: 'client-token', PRIORS_TOKEN_CODEX_V1: 'other-client-token' };
   await assert.rejects(run(process.execPath, ['scripts/asset-transfer.js', 'publish', 'missing.md', 'theme-test', 'op-token'], { cwd: path.resolve(__dirname, '..'), env }), /ENOENT/);
   // The helper checks its explicit Asset token before making a request once a file exists.
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'priors-asset-token-')); const source = path.join(dir, 'probe.md');
@@ -240,7 +242,7 @@ async function listenFixture(t, server) {
 async function transferFixture(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'priors-asset-contract-'));
   t.after(() => fs.rm(dir, {recursive:true, force:true}));
-  const env = {...process.env, PRIORS_ASSET_TOKEN:'fixture-claude', PRIORS_ASSET_TOKEN_CODEX:'fixture-codex',
+  const env = {...cleanEnv(), PRIORS_ASSET_TOKEN:'fixture-claude', PRIORS_ASSET_TOKEN_CODEX:'fixture-codex',
     PRIORS_ASSET_TRANSFER_STATE:path.join(dir, 'transfers.json')};
   return {dir, env};
 }
@@ -414,10 +416,11 @@ test('both transfer helpers classify bounded HTTP failures without exposing raw 
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'priors-asset-classification-'));
   const source=path.join(dir,'synthetic.txt');
   await fs.writeFile(source,'fixture');
-  const env={...process.env,PRIORS_ASSET_ENDPOINT:'http://127.0.0.1:'+server.address().port,
-    PRIORS_ASSET_TOKEN:'fixture',PRIORS_ASSET_TRANSFER_STATE:path.join(dir,'state.json')};
+  const env={...cleanEnv(),PRIORS_ASSET_ENDPOINT:'http://127.0.0.1:'+server.address().port,
+    PRIORS_ASSET_TOKEN:'fixture',PRIORS_ASSET_TOKEN_CODEX:'fixture',PRIORS_ASSET_TRANSFER_STATE:path.join(dir,'state.json')};
   const cases=[
-    {status:410,error:'upload_expired'},
+    {status:410,error:'upload_expired',hint:true},
+    {status:422,error:'upload_timeout',kind:'timeout',hint:true,body:{error:'upload_timeout'}},
     {status:413,error:'asset_monthly_limit',body:{error:'asset_quota_exceeded',detail:{resource:'asset_upload_starts_month'}}},
     {status:413,error:'asset_byte_limit',body:{error:'asset_quota_exceeded',detail:{resource:'asset_tenant_bytes'}}},
     {status:422,error:'scanner_definitions_stale',body:{error:'scanner_definitions_stale'}},
@@ -431,10 +434,43 @@ test('both transfer helpers classify bounded HTTP failures without exposing raw 
         await assert.rejects(run(process.execPath,[path.resolve(__dirname,script),'publish',source,'synthetic'],{env}),error=>{
           assert.equal(JSON.parse(error.stderr).error,item.error);
           if(item.kind) assert.equal(JSON.parse(error.stderr).kind,item.kind);
+          if(item.hint) assert.match(JSON.parse(error.stderr).hint,/resume <operation_id> <theme_id>/);
           assert.doesNotMatch(error.stderr,/synthetic private description/);
           return true;
         });
       }
     }
   } finally { await new Promise(resolve=>server.close(resolve)); await fs.rm(dir,{recursive:true,force:true}); }
+});
+
+test('simultaneous Claude and Codex transfers preserve both records in one state file', {timeout:10_000}, async t=>{
+  const {dir,env}=await transferFixture(t);
+  const source=path.join(dir,'fixture.txt');
+  await fs.writeFile(source,'synthetic bytes');
+  const before=[];
+  const server=http.createServer(async(req,res)=>{
+    for await (const unused of req) { /* drain */ }
+    res.setHeader('content-type','application/json');
+    if(req.url==='/begin') {
+      const upload_id=req.headers.authorization==='Bearer fixture-claude'?'upload-claude':'upload-codex';
+      before.push(()=>res.end(JSON.stringify({upload_id,state:'staging'})));
+      // Both processes must have loaded the original file before either can write.
+      if(before.length===2) before.forEach(reply=>reply());
+    } else {
+      res.end(JSON.stringify({asset_id:req.url.split('/')[1],state:'available'}));
+    }
+  });
+  env.PRIORS_ASSET_ENDPOINT='http://127.0.0.1:'+await listenFixture(t,server);
+  const operations=[[claudeTransfer,'op-claude'],[codexTransfer,'op-codex']];
+  await Promise.all(operations.map(([script,key])=>run(process.execPath,[script,'publish',source,'fixture',key],{env,timeout:5000})));
+  const records=JSON.parse(await fs.readFile(env.PRIORS_ASSET_TRANSFER_STATE,'utf8'));
+  assert.deepEqual(Object.keys(records).sort(),['op-claude','op-codex']);
+  for(const [script,key] of operations){
+    assert.equal(records[key].stage,'available');
+    const receipt=JSON.parse((await run(process.execPath,[script,'resume',key,'fixture'],{env,timeout:5000})).stdout);
+    assert.equal(receipt.asset_id,records[key].asset_id);
+    assert.equal(receipt.replayed,true);
+  }
+  assert.equal(before.length,2);
+  await assert.rejects(fs.stat(env.PRIORS_ASSET_TRANSFER_STATE+'.lock'),{code:'ENOENT'});
 });

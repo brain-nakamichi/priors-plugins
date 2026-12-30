@@ -7,6 +7,11 @@ const fs = require('node:fs');
 const fsp = fs.promises;
 const path = require('node:path');
 const crypto = require('node:crypto');
+const os = require('node:os');
+const { Readable, Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+const { setTimeout: delay } = require('node:timers/promises');
+const { isDeepStrictEqual } = require('node:util');
 
 const tls = require('node:tls');
 const TOKEN_ENV = 'PRIORS_ASSET_TOKEN';
@@ -106,14 +111,46 @@ function safeName(value) {
   return name;
 }
 function mediaType(name) { const ext = path.extname(name).toLowerCase(); return ({'.md':'text/markdown','.txt':'text/plain','.csv':'text/csv','.json':'application/json','.pdf':'application/pdf','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'})[ext] || 'application/octet-stream'; }
-async function readState() { try { return JSON.parse(await fsp.readFile(stateFile(), 'utf8')); } catch { return {}; } }
-async function writeState(state) {
-  await at('transfer_state', 'file_write', async () => {
-    const file = stateFile();
-    await fsp.mkdir(path.dirname(file), { recursive:true });
-    const tmp = file + '.tmp-' + process.pid;
-    await fsp.writeFile(tmp, JSON.stringify(state, null, 2) + '\n', { mode:0o600 });
-    await fsp.rename(tmp, file);
+async function readState(file=stateFile()) {
+  return at('transfer_state','file_read',async()=>{
+    try {
+      const state=JSON.parse(await fsp.readFile(file,'utf8'));
+      if (!state || typeof state!=='object' || Array.isArray(state)) fail('asset_transfer_state_invalid');
+      return state;
+    } catch (error) {
+      if (error.code==='ENOENT') return {};
+      if (error instanceof SyntaxError) fail('asset_transfer_state_invalid');
+      throw error;
+    }
+  });
+}
+async function writeState(key,row,previous) {
+  await at('transfer_state','file_write',async()=>{
+    const file=stateFile();
+    await fsp.mkdir(path.dirname(file),{recursive:true});
+    const lock=file+'.lock';
+    const started=performance.now();
+    let handle;
+    for (;;) {
+      try { handle=await fsp.open(lock,'wx',0o600); break; }
+      catch (error) {
+        if (error.code!=='EEXIST') throw error;
+        if (performance.now()-started>=3_000) fail('asset_transfer_state_busy');
+        await delay(40);
+      }
+    }
+    const tmp=file+'.tmp-'+crypto.randomUUID();
+    try {
+      const state=await readState(file);
+      const current=Object.hasOwn(state,key)?state[key]:undefined;
+      if (!isDeepStrictEqual(current,previous)) fail('asset_transfer_state_conflict');
+      await fsp.writeFile(tmp,JSON.stringify({...state,[key]:row},null,2)+'\n',{mode:0o600,flag:'wx'});
+      await fsp.rename(tmp,file);
+    } finally {
+      await fsp.unlink(tmp).catch(()=>{});
+      await handle.close();
+      await fsp.unlink(lock);
+    }
   });
 }
 async function failureBody(response) {
@@ -141,7 +178,16 @@ async function request(stage, suffix, decode, init={}) {
   }));
   if (!response.ok) {
     if (response.status === 410) fail('upload_expired',stage,'expired');
-    const body = response.status === 413 || response.status === 422 ? await failureBody(response) : null;
+    const body = [413,422,503].includes(response.status) ? await failureBody(response) : null;
+    if (body?.error === 'asset_file_too_large') {
+      const error=new TransferError('asset_file_too_large',stage,'size');
+      if (Number.isSafeInteger(body.detail?.current) && Number.isSafeInteger(body.detail?.limit))
+        error.size={actual:body.detail.current,limit:body.detail.limit};
+      throw error;
+    }
+    if (body?.error === 'xlsx_expansion_limit') fail(body.error,stage,'size');
+    if (body?.error === 'asset_busy') fail('asset_busy',stage,'busy');
+    if (response.status===422 && body?.error==='upload_timeout') fail('upload_timeout',stage,'timeout');
     if (body?.error === 'asset_quota_exceeded') {
       if (body.detail?.resource === 'asset_upload_starts_month') fail('asset_monthly_limit',stage,'monthly_quota');
       if (['asset_user_bytes','asset_tenant_bytes','asset_installation_bytes'].includes(body.detail?.resource)) {
@@ -149,48 +195,138 @@ async function request(stage, suffix, decode, init={}) {
       }
       fail('asset_quota_exceeded',stage,'quota');
     }
-    if (['scanner_timeout','scanner_unavailable','scanner_definitions_stale','scan_rejected'].includes(body?.error)) fail(body.error,stage,'scan');
+    if (['scanner_timeout','scanner_unavailable','scanner_definitions_stale','scanner_limit','scan_rejected'].includes(body?.error)) fail(body.error,stage,'scan');
     fail('asset_http_' + response.status,stage,response.status >= 500 ? 'indeterminate' : 'http');
   }
   return at(stage, 'invalid_response', () => decode(response));
 }
-async function publish(file, themeId, idempotencyKey) {
-  const localPath = path.resolve(file);
-  const name = safeName(path.basename(localPath));
-  const bytes = await at('read_source', 'file_read', () => fsp.readFile(localPath));
-  if (!bytes.length || bytes.length > MAX_BYTES) fail('invalid_size', 'read_source', 'input');
-  const hash = crypto.createHash('sha256').update(bytes).digest('hex');
-  const state = await readState();
-  const key = idempotencyKey || crypto.randomUUID();
-  const binding = {...requestContext(), theme_id:themeId, filename:name, byte_size:bytes.length, sha256:hash};
-  const existing = Object.hasOwn(state, key) ? state[key] : undefined;
-  if (existing) {
-    validateBinding(existing, binding);
-    if (existing.stage === 'available') return publicReceipt(existing, true);
+async function serverLimit() {
+  try {
+    const response=await request('limits','/limits',result=>result.json());
+    if (!Number.isSafeInteger(response?.max_bytes) || response.max_bytes<MAX_BYTES || response.max_bytes>25_000_000)
+      fail('asset_limit_invalid','limits','invalid_response');
+    return response.max_bytes;
+  } catch (error) {
+    if (error.code==='asset_http_404') return MAX_BYTES;
+    throw error;
   }
-  const begin = await request('begin', '/begin', response => response.json(), {
-    method:'POST', headers:{'content-type':'application/json'},
-    body:JSON.stringify({theme_id:themeId, filename:name, byte_size:bytes.length, idempotency_key:key}),
+}
+
+function sizeError(actual,limit) {
+  const error=new TransferError('asset_file_too_large','read_source','size');
+  error.size={actual,limit};
+  return error;
+}
+
+async function snapshot(source,limit,task) {
+  const info=await at('read_source','file_read',()=>fsp.stat(source));
+  if (!info.isFile()||!info.size) fail('invalid_size','read_source','input');
+  if (info.size>limit) throw sizeError(info.size,limit);
+  const dir=await at('read_source','file_write',()=>fsp.mkdtemp(path.join(os.tmpdir(),'priors-transfer-')));
+  const staged=path.join(dir,'source');
+  const sha=crypto.createHash('sha256');
+  let size=0;
+  try {
+    await at('read_source','file_read',()=>pipeline(fs.createReadStream(source),new Transform({
+      transform(chunk,_encoding,callback) {
+        size+=chunk.length;
+        if(size>limit) return callback(sizeError(size,limit));
+        sha.update(chunk);callback(null,chunk);
+      },
+    }),fs.createWriteStream(staged,{flags:'wx',mode:0o600})));
+    if(!size) fail('invalid_size','read_source','input');
+    return await task(staged,size,sha.digest('hex'));
+  } finally {
+    await fsp.unlink(staged).catch(()=>{});
+    await fsp.rmdir(dir).catch(()=>{});
+  }
+}
+
+async function publish(file, themeId, idempotencyKey, resuming = false) {
+  const localPath=path.resolve(file);
+  const name=safeName(path.basename(localPath));
+  const source=await at('read_source','file_read',()=>fsp.stat(localPath));
+  if (!source.isFile() || !source.size) fail('invalid_size','read_source','input');
+  const context=requestContext();
+  const state=await readState();
+  const key=idempotencyKey||crypto.randomUUID();
+  const existing=Object.hasOwn(state,key)?state[key]:undefined;
+  if(existing) {
+    // Reject a different destination or token before probing either endpoint.
+    if(existing.endpoint_fingerprint!==context.endpoint_fingerprint || existing.credential_fingerprint!==context.credential_fingerprint ||
+        existing.theme_id!==themeId) validateBinding(existing,{...context,theme_id:themeId});
+  }
+  // An already committed operation can return its bound result without a new network request.
+  const limit=existing ? 25_000_000 : source.size>MAX_BYTES ? await serverLimit() : MAX_BYTES;
+  return snapshot(localPath,limit,async(staged,byte_size,sha256)=>{
+    const binding={...context,theme_id:themeId,filename:name,byte_size,sha256};
+    if(existing) {
+      validateBinding(existing,binding);
+      if(existing.stage==='available') return publicReceipt(existing,true);
+      if(byte_size>MAX_BYTES) {
+        const current=await serverLimit();
+        if(byte_size>current) throw sizeError(byte_size,current);
+      }
+    }
+    let reservationKey=existing?.reservation_key ?? key;
+    let started, beginState, lastSaved=existing;
+    const save=async row=>{
+      await writeState(key,row,lastSaved);
+      // Compare the representation that will be read back from JSON.
+      lastSaved=JSON.parse(JSON.stringify(row));
+    };
+    const readBegin=()=>request('begin','/begin',response=>response.json(),{
+        method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({theme_id:themeId,filename:name,byte_size,idempotency_key:reservationKey}),
+      });
+    const send=async () => {
+      const begin=await readBegin();
+      beginState=begin?.state;
+      if(typeof begin?.upload_id!=='string') fail('asset_begin_invalid','begin','invalid_response');
+      const uploadId=begin.upload_id;
+      started={...existing,operation_id:key,...binding,stage:'begun',upload_id:uploadId,local_path:localPath,
+        reservation_key:reservationKey,updated_at:new Date().toISOString()};
+      await save(started);
+      if (begin.state==='available') return begin;
+      const uploadPath='/'+encodeURIComponent(uploadId);
+      if (resuming && beginState==='staging') {
+        try { await request('upload_status',uploadPath+'/upload-status',response=>response.json()); }
+        catch (error) { if (error.code!=='asset_http_404') throw error; }
+      }
+      return request('upload',uploadPath+'/upload',response=>response.json(),
+        {method:'PUT',duplex:'half',headers:{'content-type':mediaType(name),'content-length':String(byte_size)},body:fs.createReadStream(staged)});
+    };
+    let result;
+    try {
+      result=await send();
+    } catch (error) {
+      if (!resuming || beginState!=='staging' || error.code!=='upload_expired' || error.stage!=='upload_status' || !started) throw error;
+      // Recheck the idempotent receipt in case a preceding PUT committed.
+      // An indeterminate response never earns a new reservation.
+      const previous=await readBegin();
+      if (previous?.upload_id!==started.upload_id) throw error;
+      if (previous.state==='available') result=previous;
+      else {
+        if (previous.state!=='staging') throw error;
+        reservationKey='resume-'+crypto.createHash('sha256').update(JSON.stringify([key,started.upload_id])).digest('hex');
+        started={...started,reservation_key:reservationKey};
+        await save(started);
+        result=await send();
+      }
+    }
+    const assetId=result?.asset_id;
+    if(result?.state!=='available') {
+      await save({...started,stage:'failed',asset_id:typeof assetId==='string'?assetId:undefined,
+        failure_state:result?.state||'unknown',updated_at:new Date().toISOString()});
+      if(['scanner_timeout','scanner_unavailable','scanner_definitions_stale','scanner_limit','scan_rejected'].includes(result?.reason)) fail(result.reason,'upload','scan');
+      if(result?.state==='failed') fail('asset_not_available','upload','scan');
+      fail('asset_not_available','upload','indeterminate');
+    }
+    if(typeof assetId!=='string') fail('asset_upload_invalid','upload','invalid_response');
+    const saved={...started,stage:'available',asset_id:assetId,updated_at:new Date().toISOString()};
+    await save(saved);
+    return publicReceipt(saved,false);
   });
-  const uploadId = begin?.upload_id;
-  if (typeof uploadId !== 'string') fail('asset_begin_invalid', 'begin', 'invalid_response');
-  const started = {operation_id:key, ...binding, stage:'begun', upload_id:uploadId, local_path:localPath, updated_at:new Date().toISOString()};
-  await writeState({...state, [key]:started});
-  const result = await request('upload', '/' + encodeURIComponent(uploadId) + '/upload', response => response.json(),
-    {method:'PUT', headers:{'content-type':mediaType(name)}, body:bytes});
-  const assetId = result?.asset_id;
-  if (result?.state !== 'available') {
-    await writeState({...state, [key]:{...started, stage:'failed',
-      asset_id:typeof assetId === 'string' ? assetId : undefined, failure_state:result?.state || 'unknown',
-      updated_at:new Date().toISOString()}});
-    if (['scanner_timeout','scanner_unavailable','scanner_definitions_stale','scan_rejected'].includes(result?.reason)) fail(result.reason,'upload','scan');
-    if (result?.state === 'failed') fail('asset_not_available','upload','scan');
-    fail('asset_not_available','upload','indeterminate');
-  }
-  if (typeof assetId !== 'string') fail('asset_upload_invalid', 'upload', 'invalid_response');
-  const saved = {...started, stage:'available', asset_id:assetId, updated_at:new Date().toISOString()};
-  await writeState({...state, [key]:saved});
-  return publicReceipt(saved, false);
 }
 async function checkDestination(target) {
   try { await fsp.lstat(target); }
@@ -200,53 +336,51 @@ async function checkDestination(target) {
   }
   fail('asset_destination_exists', 'save', 'file_write');
 }
-async function saveDestination(target, body) {
-  const dir = path.dirname(target);
-  await at('save', 'file_write', () => fsp.mkdir(dir, {recursive:true}), 'asset_destination_write_failed');
-  const tmp = path.join(dir, '.' + path.basename(target) + '.tmp-' + process.pid + '-' + crypto.randomUUID());
-  try {
-    await at('save', 'file_write', () => fsp.writeFile(tmp, body, {mode:0o600, flag:'wx'}), 'asset_destination_write_failed');
-    await at('save', 'file_write', async () => {
-      try { await fsp.copyFile(tmp, target, fs.constants.COPYFILE_EXCL); }
-      catch (error) {
-        if (error?.code === 'EEXIST') fail('asset_destination_exists', 'save', 'file_write', 'EEXIST');
-        throw error;
-      }
-    }, 'asset_destination_write_failed');
-  } finally {
-    await fsp.unlink(tmp).catch(() => {});
-  }
-}
-async function fetchAsset(assetId, destination, expectedHash) {
-  const target = path.resolve(destination);
+async function fetchAsset(assetId,destination,expectedHash) {
+  const target=path.resolve(destination);
   safeName(path.basename(target));
   await checkDestination(target);
   requestContext();
-  const asset = '/' + encodeURIComponent(assetId);
-  const status = await request('status', asset + '/status', response => response.json());
-  if (status?.state !== 'available') fail('asset_not_available', 'status', 'unavailable');
-  const filename = safeName(status.original_filename || assetId + '.bin');
-  const body = Buffer.from(await request('content', asset + '/content', response => response.arrayBuffer()));
-  if (body.length !== Number(status.byte_size)) fail('asset_size_mismatch', 'verify', 'integrity');
-  const hash = crypto.createHash('sha256').update(body).digest('hex');
-  if ((Object.hasOwn(status, 'content_hash') && String(status.content_hash).replace(/^\\x/u,'').toLowerCase() !== hash)
-      || (expectedHash && expectedHash !== hash)) fail('asset_hash_mismatch', 'verify', 'integrity');
-  await saveDestination(target, body);
-  return {asset_id:assetId, local_path:target, filename, byte_size:body.length, sha256:hash};
+  const asset='/'+encodeURIComponent(assetId);
+  const status=await request('status',asset+'/status',response=>response.json());
+  if(status?.state!=='available') fail('asset_not_available','status','unavailable');
+  const filename=safeName(status.original_filename||assetId+'.bin');
+  const expected=Number(status.byte_size);
+  if(!Number.isSafeInteger(expected)||expected<1) fail('asset_size_mismatch','verify','integrity');
+  const dir=path.dirname(target);
+  await at('save','file_write',()=>fsp.mkdir(dir,{recursive:true}),'asset_destination_write_failed');
+  const tmp=path.join(dir,'.'+path.basename(target)+'.tmp-'+process.pid+'-'+crypto.randomUUID());
+  let size=0;
+  const hash=crypto.createHash('sha256');
+  try {
+    await request('content',asset+'/content',response=>at('save','file_write',()=>pipeline(
+      Readable.fromWeb(response.body),new Transform({
+        transform(chunk,_encoding,callback) {
+          size+=chunk.length;
+          if(size>expected) return callback(new TransferError('asset_size_mismatch','verify','integrity'));
+          hash.update(chunk);callback(null,chunk);
+        },
+      }),fs.createWriteStream(tmp,{flags:'wx',mode:0o600})
+    )));
+    if(size!==expected) fail('asset_size_mismatch','verify','integrity');
+    const sha256=hash.digest('hex');
+    if((Object.hasOwn(status,'content_hash')&&String(status.content_hash).replace(/^\\x/u,'').toLowerCase()!==sha256)
+        || (expectedHash&&expectedHash.toLowerCase()!==sha256)) fail('asset_hash_mismatch','verify','integrity');
+    await at('save','file_write',async()=>{
+      try {await fsp.copyFile(tmp,target,fs.constants.COPYFILE_EXCL);}
+      catch(error) {if(error?.code==='EEXIST')fail('asset_destination_exists','save','file_write');throw error;}
+    },'asset_destination_write_failed');
+    return {asset_id:assetId,local_path:target,filename,byte_size:size,sha256};
+  } finally {
+    await fsp.unlink(tmp).catch(()=>{});
+  }
 }
-async function resume(key, themeId) {
-  const state = await readState();
-  if (!Object.hasOwn(state, key) || !state[key]) fail('transfer_not_found');
-  const row = state[key];
-  const context = requestContext();
-  if (!row.local_path) fail('resume_local_path_missing', 'read_source', 'file_read');
-  const file = path.resolve(row.local_path);
-  const bytes = await at('read_source', 'file_read', () => fsp.readFile(file), 'resume_local_path_missing');
-  if (!bytes.length || bytes.length > MAX_BYTES) fail('invalid_size', 'read_source', 'input');
-  validateBinding(row, {...context, theme_id:themeId, filename:safeName(path.basename(file)),
-    byte_size:bytes.length, sha256:crypto.createHash('sha256').update(bytes).digest('hex')});
-  if (row.stage === 'available') return publicReceipt(row, true);
-  return publish(file, themeId, key);
+async function resume(key,themeId) {
+  const state=await readState();
+  if(!Object.hasOwn(state,key)||!state[key]) fail('transfer_not_found');
+  const row=state[key];
+  if(!row.local_path) fail('resume_local_path_missing','read_source','file_read');
+  return publish(row.local_path,themeId,key,true);
 }
 const usage = [
   'asset-transfer.js publish <local_path> <theme_id> [idempotency_key]',
@@ -278,6 +412,10 @@ function diagnostic(error) {
   const known = error instanceof TransferError;
   const result = {error:known ? error.code : 'asset_transfer_failed',
     stage:known ? error.stage ?? 'transfer' : 'transfer', kind:known ? error.kind ?? 'transfer' : 'internal'};
+  if (result.error==='upload_timeout') result.hint='Upload timed out. Retry with resume <operation_id> <theme_id>.';
+  if (result.error==='upload_expired') result.hint='Upload reservation expired. Retry with resume <operation_id> <theme_id>.';
+  if (result.error==='xlsx_expansion_limit') result.hint='XLSX expansion exceeds 26 MiB per entry or 64 MiB in total.';
+  if (known && error.size) result.detail=error.size;
   if (known && error.nodeCode) result.node_code = error.nodeCode;
   if (result.stage === 'arguments') result.usage = usage;
   if (result.error === 'asset_transfer_config_missing') result.hint = 'Set PRIORS_ASSET_ENDPOINT and ' + TOKEN_ENV + '.';
