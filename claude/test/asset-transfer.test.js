@@ -39,7 +39,10 @@ test('asset transfer publish/fetch roundtrip preserves bytes', async () => {
   const port = server.address().port;
   const env = { ...process.env, PRIORS_ASSET_ENDPOINT: `http://127.0.0.1:${port}`, PRIORS_ASSET_TOKEN: 'test-token', PRIORS_ASSET_TRANSFER_STATE: state };
   try {
-    await run(process.execPath, ['scripts/asset-transfer.js', 'publish', source, 'theme-test', 'op-test'], { cwd: path.resolve(__dirname, '..'), env });
+    const sent=await run(process.execPath, ['scripts/asset-transfer.js', 'publish', source, 'theme-test', 'op-test'], { cwd: path.resolve(__dirname, '..'), env });
+    assert.equal(JSON.parse(sent.stdout).detail_url, 'http://127.0.0.1:'+port+'/#/assets/'+assetId);
+    const replay=await run(process.execPath, ['scripts/asset-transfer.js', 'resume', 'op-test', 'theme-test'], { cwd: path.resolve(__dirname, '..'), env });
+    assert.equal(JSON.parse(replay.stdout).detail_url,JSON.parse(sent.stdout).detail_url);
     await run(process.execPath, ['scripts/asset-transfer.js', 'fetch', assetId, target], { cwd: path.resolve(__dirname, '..'), env });
     assert.deepEqual(await fs.readFile(source), await fs.readFile(target));
   } finally { await new Promise((resolve) => server.close(resolve)); await fs.rm(dir, { recursive: true, force: true }); }
@@ -398,4 +401,40 @@ test('asset TLS rejects an untrusted CA and adds the OS CA source to Node defaul
   ].join('\n'));
   await run(process.execPath,['--require',preload,claudeTransfer,'fetch','a',target],{env:{...env,FIXTURE_CA:certificate}});
   assert.equal(await fs.readFile(target,'utf8'),'abc');
+});
+
+test('both transfer helpers classify bounded HTTP failures without exposing raw responses', async () => {
+  let status=410;
+  let body={unexpected:'synthetic private description'};
+  const server=http.createServer((req,res)=>{
+    req.resume();
+    res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify(body));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'priors-asset-classification-'));
+  const source=path.join(dir,'synthetic.txt');
+  await fs.writeFile(source,'fixture');
+  const env={...process.env,PRIORS_ASSET_ENDPOINT:'http://127.0.0.1:'+server.address().port,
+    PRIORS_ASSET_TOKEN:'fixture',PRIORS_ASSET_TRANSFER_STATE:path.join(dir,'state.json')};
+  const cases=[
+    {status:410,error:'upload_expired'},
+    {status:413,error:'asset_monthly_limit',body:{error:'asset_quota_exceeded',detail:{resource:'asset_upload_starts_month'}}},
+    {status:413,error:'asset_byte_limit',body:{error:'asset_quota_exceeded',detail:{resource:'asset_tenant_bytes'}}},
+    {status:422,error:'scanner_definitions_stale',body:{error:'scanner_definitions_stale'}},
+    {status:503,error:'asset_http_503',kind:'indeterminate'},
+  ];
+  try {
+    for(const script of ['../scripts/asset-transfer.js','../../codex-plugins/priors/scripts/asset-transfer.js']){
+      for(const item of cases){
+        ({status}=item);
+        body={...item.body,unexpected:'synthetic private description'};
+        await assert.rejects(run(process.execPath,[path.resolve(__dirname,script),'publish',source,'synthetic'],{env}),error=>{
+          assert.equal(JSON.parse(error.stderr).error,item.error);
+          if(item.kind) assert.equal(JSON.parse(error.stderr).kind,item.kind);
+          assert.doesNotMatch(error.stderr,/synthetic private description/);
+          return true;
+        });
+      }
+    }
+  } finally { await new Promise(resolve=>server.close(resolve)); await fs.rm(dir,{recursive:true,force:true}); }
 });

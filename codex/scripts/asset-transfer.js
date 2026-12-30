@@ -91,7 +91,10 @@ function validateBinding(row, expected) {
 }
 function publicReceipt(row, replayed) {
   const { operation_id, stage, upload_id, local_path, filename, byte_size, sha256, asset_id, failure_state, updated_at } = row;
-  return { operation_id, stage, upload_id, local_path, filename, byte_size, sha256, asset_id, failure_state, updated_at, replayed };
+  const detail_url = stage === 'available' && typeof asset_id === 'string'
+    ? new URL('/#/assets/' + encodeURIComponent(asset_id), endpoint()).href : undefined;
+  return { operation_id, stage, upload_id, local_path, filename, byte_size, sha256, asset_id, failure_state, updated_at, replayed,
+    ...(detail_url ? {detail_url} : {}) };
 }
 function safeName(value) {
   if (typeof value !== 'string') fail('invalid_filename');
@@ -113,13 +116,42 @@ async function writeState(state) {
     await fsp.rename(tmp, file);
   });
 }
+async function failureBody(response) {
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const {done,value} = await reader.read();
+      if (done) return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      size += value.length;
+      if (size>2048) return null;
+      chunks.push(value);
+    }
+  } catch { return null; }
+  finally { void reader.cancel().catch(() => {}); }
+}
+
 async function request(stage, suffix, decode, init={}) {
   const url = endpoint() + suffix;
   if (url.toLowerCase().startsWith('https:')) await at('config', 'certificate_setup', useSystemTrust);
   const response = await at(stage, 'network', () => fetch(url, {
     ...init, redirect:'error', headers:{authorization:'Bearer ' + token(), ...init.headers},
   }));
-  if (!response.ok) fail('asset_http_' + response.status, stage, 'http');
+  if (!response.ok) {
+    if (response.status === 410) fail('upload_expired',stage,'expired');
+    const body = response.status === 413 || response.status === 422 ? await failureBody(response) : null;
+    if (body?.error === 'asset_quota_exceeded') {
+      if (body.detail?.resource === 'asset_upload_starts_month') fail('asset_monthly_limit',stage,'monthly_quota');
+      if (['asset_user_bytes','asset_tenant_bytes','asset_installation_bytes'].includes(body.detail?.resource)) {
+        fail('asset_byte_limit',stage,'byte_quota');
+      }
+      fail('asset_quota_exceeded',stage,'quota');
+    }
+    if (['scanner_timeout','scanner_unavailable','scanner_definitions_stale','scan_rejected'].includes(body?.error)) fail(body.error,stage,'scan');
+    fail('asset_http_' + response.status,stage,response.status >= 500 ? 'indeterminate' : 'http');
+  }
   return at(stage, 'invalid_response', () => decode(response));
 }
 async function publish(file, themeId, idempotencyKey) {
@@ -151,7 +183,9 @@ async function publish(file, themeId, idempotencyKey) {
     await writeState({...state, [key]:{...started, stage:'failed',
       asset_id:typeof assetId === 'string' ? assetId : undefined, failure_state:result?.state || 'unknown',
       updated_at:new Date().toISOString()}});
-    fail('asset_not_available', 'upload', 'unavailable');
+    if (['scanner_timeout','scanner_unavailable','scanner_definitions_stale','scan_rejected'].includes(result?.reason)) fail(result.reason,'upload','scan');
+    if (result?.state === 'failed') fail('asset_not_available','upload','scan');
+    fail('asset_not_available','upload','indeterminate');
   }
   if (typeof assetId !== 'string') fail('asset_upload_invalid', 'upload', 'invalid_response');
   const saved = {...started, stage:'available', asset_id:assetId, updated_at:new Date().toISOString()};
