@@ -157,7 +157,7 @@ async function writeState(key,row,previous) {
     const started=performance.now();
     let handle;
     for (;;) {
-      try { handle=await retryFile(()=>fsp.open(lock,'wx',0o600)); break; }
+      try { handle=await retryFile(()=>fsp.open(lock,'wx',0o600)); unfinishedFiles.add(lock); break; }
       catch (error) {
         if (error.code!=='EEXIST') throw error;
         if (performance.now()-started>=3_000) fail('asset_transfer_state_busy');
@@ -188,6 +188,7 @@ async function writeState(key,row,previous) {
       await forgetTemporary(tmp);
       await handle.close();
       await retryFile(()=>fsp.unlink(lock));
+      unfinishedFiles.delete(lock);
     }
   });
 }
@@ -522,6 +523,7 @@ if (require.main === module) {
   process.once('beforeExit',unfinished);
   main(process.argv.slice(2)).then(value => {
     process.removeListener('beforeExit',unfinished);
+    cleanUnfinished();
     process.stdout.write(JSON.stringify(value) + '\n');
   },error => {
     process.removeListener('beforeExit',unfinished);

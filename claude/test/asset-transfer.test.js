@@ -715,3 +715,34 @@ test('both CLIs clean reserved state and lock files after exhausted writes and c
   await assert.rejects(fs.stat(env.PRIORS_ASSET_TRANSFER_STATE),{code:'ENOENT'});
  }
 });
+
+test('each CLI cleans its own lock on unlink failure and cleans unlinked state temps after success', {skip:!codexRoot && 'Codex sibling unavailable'}, async t=>{
+ const {dir,env}=await transferFixture(t);
+ const source=path.join(dir,'successful-cleanup.txt'),preload=path.join(dir,'cleanup.cjs');
+ await fs.writeFile(source,'synthetic fixture');
+ await fs.writeFile(preload,`const f=require('node:fs/promises');
+  const unlink=f.unlink,rename=f.rename;
+  const state=process.env.PRIORS_ASSET_TRANSFER_STATE;
+  f.rename=async(from,to)=>{
+   await rename(from,to);
+   if(to===state)await f.writeFile(from,'synthetic leftover');
+  };
+  f.unlink=async name=>{
+   if(String(name).startsWith(state+'.tmp-')||(name===state+'.lock'&&process.env.FIXTURE_FAIL_LOCK==='1'))
+    throw Object.assign(Error('async cleanup denied'),{code:'EPERM'});
+   return unlink(name);
+  };
+ `);
+ const server=http.createServer((req,res)=>{
+  req.resume();
+  res.end(JSON.stringify(req.method==='POST'?{upload_id:'fixture-upload',state:'staging'}:{asset_id:'fixture-asset',state:'available'}));
+ });
+ env.PRIORS_ASSET_ENDPOINT='http://127.0.0.1:'+await listenFixture(t,server);
+ for(const [index,script] of [claudeTransfer,codexTransfer].entries()){
+  const publish=(key,extra={})=>run(process.execPath,['--require',preload,script,'publish',source,'synthetic',key],{env:{...env,...extra}});
+  await assert.rejects(publish('lock-'+index,{FIXTURE_FAIL_LOCK:'1'}));
+  assert.ok(!(await fs.readdir(dir)).some(name=>name.endsWith('.lock')||name.includes('.tmp-')));
+  assert.equal(JSON.parse((await publish('finished-'+index)).stdout).asset_id,'fixture-asset');
+  assert.ok(!(await fs.readdir(dir)).some(name=>name.endsWith('.lock')||name.includes('.tmp-')));
+ }
+});
