@@ -171,9 +171,18 @@ async function writeState(key,row,previous) {
       if (!isDeepStrictEqual(current,previous)) fail('asset_transfer_state_conflict');
       // Reserve a private path, then rewrite our own file from byte zero on failure.
       const reservation=await retryFile(()=>fsp.open(tmp,'wx',0o600));
-      await reservation.close();
-      const bytes=JSON.stringify({...state,[key]:row},null,2)+'\n';
-      await retryFile(()=>fsp.writeFile(tmp,bytes,{flag:'w'}));
+      unfinishedFiles.add(tmp);
+      try {
+        const bytes=Buffer.from(JSON.stringify({...state,[key]:row},null,2)+'\n');
+        await retryFile(async()=>{
+          await reservation.truncate(0);
+          for(let offset=0;offset<bytes.length;){
+            const {bytesWritten}=await reservation.write(bytes,offset,bytes.length-offset,offset);
+            if(!bytesWritten)throw new Error('transfer state write stalled');
+            offset+=bytesWritten;
+          }
+        });
+      } finally {await reservation.close();}
       await retryFile(()=>fsp.rename(tmp,file));
     } finally {
       await forgetTemporary(tmp);
@@ -209,7 +218,7 @@ function trackedWriteStream(file){
   return stream;
 }
 async function forgetTemporary(file){
-  try {await fsp.unlink(file);unfinishedFiles.delete(file);} catch(error) {
+  try {await retryFile(()=>fsp.unlink(file));unfinishedFiles.delete(file);} catch(error) {
     if(error?.code==='ENOENT')unfinishedFiles.delete(file);
   }
 }
@@ -502,9 +511,12 @@ if (require.main === module) {
     process.stderr.write(JSON.stringify(diagnostic(error)) + '\n');
     process.exitCode = 1;
   };
-  const unfinished = () => {
+  const cleanUnfinished = () => {
     for(const file of unfinishedFiles)try{fs.unlinkSync(file);}catch{}
     for(const directory of unfinishedDirectories)try{fs.rmdirSync(directory);}catch{}
+  };
+  const unfinished = () => {
+    cleanUnfinished();
     reportFailure(new TransferError('asset_transfer_unfinished',requestStage,'network'));
   };
   process.once('beforeExit',unfinished);
@@ -513,6 +525,7 @@ if (require.main === module) {
     process.stdout.write(JSON.stringify(value) + '\n');
   },error => {
     process.removeListener('beforeExit',unfinished);
+    cleanUnfinished();
     reportFailure(error);
   });
 }

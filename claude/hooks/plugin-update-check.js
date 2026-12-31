@@ -38,12 +38,13 @@ function readState(file) {
 }
 
 function writeState(file, state) {
+  const tmp = `${file}.${process.pid}.tmp`;
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state), { encoding: 'utf8', mode: 0o600 });
     retryFileSync(() => fs.renameSync(tmp, file));
   } catch { /* notification must never break SessionStart */ }
+  finally { try { retryFileSync(() => fs.unlinkSync(tmp)); } catch { /* already moved or inaccessible */ } }
 }
 
 function allowedUrl(raw, env) {

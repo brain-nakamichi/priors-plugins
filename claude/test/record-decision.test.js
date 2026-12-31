@@ -67,3 +67,33 @@ test('GEN983: fixed hook declaration is optional and validated before writing', 
     assert.equal(fs.readFileSync(file, 'utf8'), before);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('turn state and Stop diagnostic recover from transient rename failures', t => {
+  const { activeTurnId, recordDecision, recordStopInvocation } = require('../hooks/decision-audit.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'priors-decision-rename-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = {
+    PRIORS_DECISION_AUDIT_FILE: path.join(dir, 'audit.jsonl'),
+    PRIORS_TURN_STATE_FILE: path.join(dir, 'turn.json'),
+    PRIORS_STOP_DIAGNOSTIC_FILE: path.join(dir, 'stop.json'),
+  };
+  const attempts = new Map([[env.PRIORS_TURN_STATE_FILE, 0], [env.PRIORS_STOP_DIAGNOSTIC_FILE, 0]]);
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (src, dst) => {
+    if (attempts.has(dst)) {
+      const n = attempts.get(dst) + 1;
+      attempts.set(dst, n);
+      if (n <= 2) throw Object.assign(new Error('synthetic rename contention'), { code: n === 1 ? 'EPERM' : 'EBUSY' });
+    }
+    return rename(src, dst);
+  });
+  const sessionId = '10000000-0000-4000-8000-000000000001';
+  const turnId = '20000000-0000-4000-8000-000000000001';
+  recordDecision({ decision: 'pending', client: 'claude', phase: 'turn-start', source: 'hook', sessionId, turnId }, env);
+  assert.equal(activeTurnId(sessionId, 'claude', env), turnId);
+  const stop = recordStopInvocation({ stopHookActive: true, invalidLines: 1 }, env);
+  assert.deepEqual(JSON.parse(fs.readFileSync(stop.file, 'utf8')), stop.event);
+  assert.equal(stop.event.stop_hook_active, true);
+  assert.deepEqual([...attempts.values()], [3, 3]);
+  assert.ok(fs.readdirSync(dir).every(name => !name.endsWith('.tmp')));
+});

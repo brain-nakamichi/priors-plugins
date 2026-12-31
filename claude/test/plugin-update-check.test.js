@@ -51,3 +51,26 @@ test('only the validated numeric version reaches the notice', async t => {
   assert.ok(notice.includes('→ ' + latest + '）'));
   assert.doesNotMatch(notice, /ignore previous instructions/);
 });
+
+test('update notice retries state replacement and cleans the temporary file on failure', async t => {
+  const env = state(t);
+  const file = env.PRIORS_PLUGIN_UPDATE_STATE_FILE;
+  const rename = fs.renameSync;
+  let attempts = 0;
+  let fail = false;
+  t.mock.method(fs, 'renameSync', (src, dst) => {
+    if (dst === file && (++attempts <= 2 || fail)) {
+      throw Object.assign(new Error('synthetic rename failure'), { code: fail ? 'EACCES' : 'EPERM' });
+    }
+    return rename(src, dst);
+  });
+  const latest = bump(currentVersion());
+  assert.ok(await checkPluginUpdate(env, async () => ({ version: latest })));
+  assert.equal(attempts, 3);
+  assert.equal(await checkPluginUpdate(env, async () => ({ version: latest })), null);
+  const before = fs.readFileSync(file, 'utf8');
+  fail = true;
+  await checkPluginUpdate(env, async () => ({ version: bump(latest) }));
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['state.json']);
+});

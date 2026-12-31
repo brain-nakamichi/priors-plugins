@@ -3,6 +3,7 @@
 // end-of-turn notice built from it. IDs and versions only: no title, body, summary, error text or network.
 // Every failure is swallowed by the callers; this file never blocks a save or a stop.
 const fs = require('node:fs');
+const {retryFileSync} = require('../scripts/retry-file-operation.js');
 const os = require('node:os');
 const path = require('node:path');
 const { parseSavedResponse, unwrapSaveResponse } = require('./save-response.js');
@@ -29,7 +30,6 @@ function readLedger(env = process.env) {
   return { schema: 'priors.pending-cards.v1', sessions: {} };
 }
 
-const {retryFileSync} = require('../scripts/retry-file-operation.js');
 function writeLedger(data, env = process.env, nowMs = Date.now()) {
   const entries = Object.entries(data.sessions)
     .filter(([id, s]) => SESSION.test(id) && s && typeof s === 'object' && nowMs - Number(s.updated_at_ms || 0) <= MAX_AGE_MS

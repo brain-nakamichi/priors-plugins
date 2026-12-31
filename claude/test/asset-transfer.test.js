@@ -644,13 +644,20 @@ test('both CLIs retry an interrupted state write and contested atomic rename', {
  const source=path.join(dir,'retry.txt'),preload=path.join(dir,'contended.cjs');
  await fs.writeFile(source,'synthetic contention fixture');
  await fs.writeFile(preload,`const f=require('node:fs/promises');let writes=0,renames=0;
-  const write=f.writeFile,rename=f.rename;
-  f.writeFile=async (name,data,...args)=>{
-   if(String(name).startsWith(process.env.PRIORS_ASSET_TRANSFER_STATE+'.tmp-') && ++writes===1){
-    await write(name,'partial fixture',...args);
-    throw Object.assign(Error('write contention'),{code:'EPERM'});
+  const open=f.open,rename=f.rename;
+  f.open=async (name,...args)=>{
+   const handle=await open(name,...args);
+   if(String(name).startsWith(process.env.PRIORS_ASSET_TRANSFER_STATE+'.tmp-')){
+    const write=handle.write.bind(handle);
+    handle.write=async (bytes,offset,length,position)=>{
+     if(++writes===1){
+      await write(bytes,offset,Math.min(8,length),position);
+      throw Object.assign(Error('write contention'),{code:'EPERM'});
+     }
+     return write(bytes,offset,length,position);
+    };
    }
-   return write(name,data,...args);
+   return handle;
   };
   f.rename=async (from,to)=>{
    if(to===process.env.PRIORS_ASSET_TRANSFER_STATE && ++renames<=2)
@@ -671,4 +678,40 @@ test('both CLIs retry an interrupted state write and contested atomic rename', {
   assert.equal(state[key].stage,'available');
  }
  assert.ok(!(await fs.readdir(dir)).some(name=>name.endsWith('.lock')||name.includes('.tmp-')));
+});
+
+test('both CLIs clean reserved state and lock files after exhausted writes and cleanup retries', {skip:!codexRoot && 'Codex sibling unavailable'}, async t=>{
+ const {dir,env}=await transferFixture(t);
+ const source=path.join(dir,'cleanup.txt'),preload=path.join(dir,'exhausted.cjs');
+ await fs.writeFile(source,'synthetic fixture');
+ await fs.writeFile(preload,`const f=require('node:fs/promises');
+  const open=f.open,unlink=f.unlink;
+  const isStateTemp=name=>String(name).startsWith(process.env.PRIORS_ASSET_TRANSFER_STATE+'.tmp-');
+  f.open=async (name,...args)=>{
+   const handle=await open(name,...args);
+   if(isStateTemp(name)) {
+    const write=handle.write.bind(handle);
+    handle.write=async (bytes,offset,length,position)=>{
+     await write(bytes,offset,Math.min(8,length),position);
+     throw Object.assign(Error('persistent write contention'),{code:'EPERM'});
+    };
+   }
+   return handle;
+  };
+  f.unlink=async name=>{
+   if(isStateTemp(name))throw Object.assign(Error('persistent async cleanup failure'),{code:'EPERM'});
+   return unlink(name);
+  };
+ `);
+ const server=http.createServer((req,res)=>{
+  req.resume();
+  res.end(JSON.stringify(req.method==='POST'?{upload_id:'fixture-upload',state:'staging'}:{asset_id:'fixture-asset',state:'available'}));
+ });
+ env.PRIORS_ASSET_ENDPOINT='http://127.0.0.1:'+await listenFixture(t,server);
+ for(const [index,script] of [claudeTransfer,codexTransfer].entries()){
+  await assert.rejects(run(process.execPath,['--require',preload,script,'publish',source,'synthetic','cleanup-'+index],{env}),
+    error=>JSON.parse(error.stderr).stage==='transfer_state');
+  assert.ok(!(await fs.readdir(dir)).some(name=>name.endsWith('.lock')||name.includes('.tmp-')));
+  await assert.rejects(fs.stat(env.PRIORS_ASSET_TRANSFER_STATE),{code:'ENOENT'});
+ }
 });
