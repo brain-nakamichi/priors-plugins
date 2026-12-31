@@ -187,7 +187,8 @@ async function writeState(key,row,previous) {
     } finally {
       await forgetTemporary(tmp);
       await handle.close();
-      await retryFile(()=>fsp.unlink(lock));
+      try { await retryFile(()=>fsp.unlink(lock)); }
+      catch (error) { if(error?.code!=='ENOENT')throw error; }
       unfinishedFiles.delete(lock);
     }
   });

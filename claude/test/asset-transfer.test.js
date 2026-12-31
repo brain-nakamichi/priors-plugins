@@ -730,6 +730,7 @@ test('each CLI cleans its own lock on unlink failure and cleans unlinked state t
   f.unlink=async name=>{
    if(String(name).startsWith(state+'.tmp-')||(name===state+'.lock'&&process.env.FIXTURE_FAIL_LOCK==='1'))
     throw Object.assign(Error('async cleanup denied'),{code:'EPERM'});
+   if(name===state+'.lock'&&process.env.FIXTURE_MISSING_LOCK==='1')await unlink(name);
    return unlink(name);
   };
  `);
@@ -742,7 +743,22 @@ test('each CLI cleans its own lock on unlink failure and cleans unlinked state t
   const publish=(key,extra={})=>run(process.execPath,['--require',preload,script,'publish',source,'synthetic',key],{env:{...env,...extra}});
   await assert.rejects(publish('lock-'+index,{FIXTURE_FAIL_LOCK:'1'}));
   assert.ok(!(await fs.readdir(dir)).some(name=>name.endsWith('.lock')||name.includes('.tmp-')));
-  assert.equal(JSON.parse((await publish('finished-'+index)).stdout).asset_id,'fixture-asset');
+  assert.equal(JSON.parse((await publish('finished-'+index,{FIXTURE_MISSING_LOCK:'1'})).stdout).asset_id,'fixture-asset');
   assert.ok(!(await fs.readdir(dir)).some(name=>name.endsWith('.lock')||name.includes('.tmp-')));
+ }
+});
+
+test('both clients leave a pre-existing foreign lock after waiting times out',{skip:!codexRoot && 'Codex sibling unavailable'},async t=>{
+ const {dir,env}=await transferFixture(t);
+ const source=path.join(dir,'foreign-lock.txt');
+ const lock=env.PRIORS_ASSET_TRANSFER_STATE+'.lock';
+ await fs.writeFile(source,'synthetic fixture');
+ await fs.writeFile(lock,'other process');
+ const server=http.createServer((req,res)=>{req.resume();res.end(JSON.stringify({upload_id:'fixture-upload',state:'staging'}));});
+ env.PRIORS_ASSET_ENDPOINT='http://127.0.0.1:'+await listenFixture(t,server);
+ for(const script of [claudeTransfer,codexTransfer]){
+  await assert.rejects(run(process.execPath,[script,'publish',source,'synthetic','foreign-lock'],{env}),
+   error=>JSON.parse(error.stderr).error==='asset_transfer_state_busy');
+  assert.equal(await fs.readFile(lock,'utf8'),'other process');
  }
 });
