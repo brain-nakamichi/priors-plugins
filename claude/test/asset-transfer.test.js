@@ -156,6 +156,7 @@ test('asset transfer replay and resume require the original scope and payload', 
   let begins = 0; let uploads = 0; let requests = 0;
   const server = http.createServer(async (req, res) => {
     requests++;
+    if(req.method==='GET'&&req.url.endsWith('/status')){res.end(JSON.stringify({state:'available'}));return;}
     if (req.url === '/begin' && req.method === 'POST') {
       begins++; for await (const _chunk of req) {}
       res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ upload_id: `upload-${begins}` })); return;
@@ -335,12 +336,19 @@ test('asset receipt verifies server and caller SHA-256 before creating files, in
 test('asset failures identify network, HTTP and saving stages without leaking private data', async t => {
   const {dir,env} = await transferFixture(t);
   const target = path.join(dir,'out.txt');
-  // A fixture bound to the wrong protocol reliably produces a closed connection.
+  // Return invalid HTTP after seeing the request so both Node versions surface a parser failure.
   const net = require('node:net');
-  const dead = net.createServer(socket => socket.destroy());
+  const dead = net.createServer(socket => socket.once('data',()=>socket.end('fixture invalid HTTP\r\n\r\n')));
   env.PRIORS_ASSET_ENDPOINT = 'http://127.0.0.1:' + await listenFixture(t,dead) + '/private-path';
   const network = await transferError([claudeTransfer,'fetch','a',target],env);
   assert.deepEqual([network.error,network.stage,network.kind], ['asset_transfer_failed','status','network']);
+  const disconnected=net.createServer(socket=>socket.destroy());
+  env.PRIORS_ASSET_ENDPOINT='http://127.0.0.1:'+await listenFixture(t,disconnected)+'/private-path';
+  for(const script of [claudeTransfer,codexTransfer]){
+    const failure=await transferError([script,'fetch','a',target],env);
+    assert.ok(['asset_transfer_failed','asset_transfer_unfinished'].includes(failure.error));
+    assert.equal(failure.kind,'network');
+  }
   let rejectContent = true;
   const server = http.createServer((req,res) => {
     if (req.url.endsWith('/status')) {
@@ -424,6 +432,8 @@ test('both transfer helpers classify bounded HTTP failures without exposing raw 
     {status:413,error:'asset_monthly_limit',body:{error:'asset_quota_exceeded',detail:{resource:'asset_upload_starts_month'}}},
     {status:413,error:'asset_byte_limit',body:{error:'asset_quota_exceeded',detail:{resource:'asset_tenant_bytes'}}},
     {status:422,error:'scanner_definitions_stale',body:{error:'scanner_definitions_stale'}},
+    {status:400,error:'asset_text_encoding_invalid',kind:'input',body:{error:'asset_text_encoding_invalid'}},
+    {status:503,error:'asset_upload_metadata_unavailable',kind:'unavailable',body:{error:'asset_upload_metadata_unavailable'}},
     {status:503,error:'asset_http_503',kind:'indeterminate'},
   ];
   try {
@@ -473,4 +483,138 @@ test('simultaneous Claude and Codex transfers preserve both records in one state
   }
   assert.equal(before.length,2);
   await assert.rejects(fs.stat(env.PRIORS_ASSET_TRANSFER_STATE+'.lock'),{code:'ENOENT'});
+});
+
+
+test('both transfer CLIs refuse bad name or mismatched content without reaching the server',async()=>{
+ let calls=0;
+ const server=http.createServer((_,res)=>{calls++;res.writeHead(500).end();});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'priors-asset-name-mismatch-'));
+ try{
+  const env={...cleanEnv(),PRIORS_ASSET_ENDPOINT:'http://127.0.0.1:'+server.address().port,
+    PRIORS_ASSET_TOKEN:'fixture',PRIORS_ASSET_TRANSFER_STATE:path.join(dir,'state.json')};
+  for(const [name,reason] of [['report.js','asset_extension_unsupported'],['image.png','asset_type_mismatch'],
+      ['report\u2068.txt','asset_name_invalid'],['report.xlsx','asset_type_mismatch']]){
+   const source=path.join(dir,name);
+   await fs.writeFile(source,'synthetic plain text');
+   for(const cli of ['../scripts/asset-transfer.js','../../codex-plugins/priors/scripts/asset-transfer.js']){
+    const args=[path.resolve(__dirname,cli),'publish',source,'theme-fixture','type-fixture'];
+    await assert.rejects(run(process.execPath,args,{env}),new RegExp(reason));
+   }
+  }
+  assert.equal(calls,0);
+ }finally{
+  await new Promise(resolve=>server.close(resolve));
+  await fs.rm(dir,{recursive:true,force:true});
+ }
+});
+
+
+test('unsettled CLI upload preserves the receipt and synchronously removes its source copy',async t=>{
+ const {dir,env}=await transferFixture(t);
+ const source=path.join(dir,'synthetic.txt');
+ await fs.writeFile(source,'synthetic');
+ const preload=path.join(dir,'stall.cjs');
+ await fs.writeFile(preload,"globalThis.fetch=async (_url,init)=>{if(init.method==='PUT')return new Promise(()=>{});return new Response(JSON.stringify({upload_id:'fixture-upload',state:'staging'}));};");
+ for(const script of [claudeTransfer,codexTransfer]){
+  const tmp=await fs.mkdtemp(path.join(dir,'temp-'));
+  const statePath=path.join(tmp,'state.json');
+  const result=await transferError(['--require',preload,script,'publish',source,'synthetic','fixture-operation'],{
+   ...env,TMP:tmp,TEMP:tmp,TMPDIR:tmp,PRIORS_ASSET_ENDPOINT:'http://127.0.0.1:1',PRIORS_ASSET_TRANSFER_STATE:statePath,
+  });
+  assert.equal(result.error,'asset_transfer_unfinished');
+  assert.equal(result.stage,'upload');
+  assert.equal(result.operation_id,'fixture-operation');
+  assert.match(result.hint,/resume <operation_id> <theme_id>/);
+  assert.deepEqual(await fs.readdir(tmp),['state.json']);
+  assert.equal(JSON.parse(await fs.readFile(statePath,'utf8'))['fixture-operation'].stage,'begun');
+ }
+});
+
+test('both CLIs forward an XLSX with trailing bytes to server validation',async t=>{
+ const {dir,env}=await transferFixture(t);
+ const source=path.join(dir,'synthetic.xlsx');
+ await fs.writeFile(source,Buffer.concat([Buffer.from('PK'),Buffer.alloc(70000)]));
+ const requests=[];
+ const server=http.createServer((req,res)=>{
+  requests.push(req.method);
+  req.resume();
+  if(req.method==='POST')res.end(JSON.stringify({upload_id:'fixture-upload',state:'staging'}));
+  else res.end(JSON.stringify({asset_id:'fixture-asset',state:'available'}));
+ });
+ env.PRIORS_ASSET_ENDPOINT='http://127.0.0.1:'+await listenFixture(t,server);
+ for(const [index,script] of [claudeTransfer,codexTransfer].entries()){
+  const result=await run(process.execPath,[script,'publish',source,'synthetic','fixture-'+index],{env});
+  assert.equal(JSON.parse(result.stdout).asset_id,'fixture-asset');
+ }
+ assert.deepEqual(requests,['POST','PUT','POST','PUT']);
+});
+
+test('both CLIs publish valid CSV and plain text starting with PK',async t=>{
+ const {dir,env}=await transferFixture(t);
+ let uploads=0;
+ const server=http.createServer((req,res)=>{
+  req.resume();
+  if(req.method==='POST')res.end(JSON.stringify({upload_id:'fixture-upload',state:'staging'}));
+  else {uploads++;res.end(JSON.stringify({asset_id:'fixture-asset',state:'available'}));}
+ });
+ env.PRIORS_ASSET_ENDPOINT='http://127.0.0.1:'+await listenFixture(t,server);
+ for(const [name,content] of [['fixture.csv','PK,name\n1,a'],['fixture.txt','PKI 構成']]){
+  const source=path.join(dir,name);
+  await fs.writeFile(source,content);
+  for(const [index,script] of [claudeTransfer,codexTransfer].entries()){
+   const result=await run(process.execPath,[script,'publish',source,'synthetic','fixture-'+name+'-'+index],{env});
+   assert.equal(JSON.parse(result.stdout).asset_id,'fixture-asset');
+  }
+ }
+ assert.equal(uploads,4);
+});
+
+test('both CLIs report the generated publish key before a receipt exists',async t=>{
+ const {dir,env}=await transferFixture(t);
+ const source=path.join(dir,'synthetic.txt'),preload=path.join(dir,'stall-before-receipt.cjs');
+ await fs.writeFile(source,'synthetic');
+ await fs.writeFile(preload,'globalThis.fetch=async()=>new Promise(()=>{});');
+ for(const script of [claudeTransfer,codexTransfer]){
+  const statePath=path.join(dir,'no-receipt.json');
+  const result=await transferError(['--require',preload,script,'publish',source,'synthetic'],{
+   ...env,PRIORS_ASSET_ENDPOINT:'http://127.0.0.1:1',PRIORS_ASSET_TRANSFER_STATE:statePath,
+  });
+  assert.equal(result.error,'asset_transfer_unfinished');
+  assert.match(result.operation_id,/^[0-9a-f-]{36}$/);
+  assert.match(result.hint,/publish .*same operation_id/);
+  assert.doesNotMatch(result.hint,/resume/);
+  await assert.rejects(fs.access(statePath),{code:'ENOENT'});
+ }
+});
+
+test('upload replay reports deletion before requiring an upload id in both CLIs', async () => {
+  let state = 'scheduled';
+  const server = http.createServer((req, res) => {
+    assert.equal(req.url, '/begin');
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ asset_id: 'synthetic', state }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'priors-deletion-replay-'));
+  try {
+    const source = path.join(dir, 'source.txt');
+    await fs.writeFile(source, 'synthetic');
+    for (const [script, token] of [
+      ['../scripts/asset-transfer.js', 'PRIORS_ASSET_TOKEN'],
+      ['../../codex-plugins/priors/scripts/asset-transfer.js', 'PRIORS_ASSET_TOKEN_CODEX'],
+    ]) {
+      for (state of ['scheduled', 'storage_pending', 'deleted']) {
+        const env = { ...cleanEnv(), PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:' + server.address().port,
+          [token]: 'synthetic', PRIORS_ASSET_TRANSFER_STATE: path.join(dir, 'operation.json') };
+        await assert.rejects(run(process.execPath,
+          [path.resolve(__dirname, script), 'publish', source, 'TEST', 'synthetic-' + state], {env}),
+          error => error.code === 1 && /asset_deleted/.test(error.stderr));
+      }
+    }
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

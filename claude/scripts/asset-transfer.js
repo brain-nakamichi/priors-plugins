@@ -110,7 +110,31 @@ function safeName(value) {
   if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu.test(stem)) fail('invalid_filename');
   return name;
 }
-function mediaType(name) { const ext = path.extname(name).toLowerCase(); return ({'.md':'text/markdown','.txt':'text/plain','.csv':'text/csv','.json':'application/json','.pdf':'application/pdf','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'})[ext] || 'application/octet-stream'; }
+function mediaType(name) {
+  const ext=/\.([a-z0-9]+)$/iu.exec(name)?.[1]?.toLowerCase();
+  return Object.hasOwn(mediaTypes,ext)?mediaTypes[ext]:undefined;
+}
+const mediaTypes={md:'text/markdown',markdown:'text/markdown',txt:'text/plain',csv:'text/csv',json:'application/json',
+ pdf:'application/pdf',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',
+ xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'};
+async function validateSourceType(file,size,type) {
+ const fileHandle=await at('read_source','file_read',()=>fsp.open(file,'r'));
+ try {
+  const header=Buffer.alloc(Math.min(size,16));
+  await at('read_source','file_read',()=>fileHandle.read(header,0,header.length,0));
+  const text=header.toString('latin1');
+  let actual;
+  if(text.startsWith('\x89PNG\r\n\x1a\n')) actual=mediaTypes.png;
+  else if(text.startsWith('\xff\xd8\xff')) actual=mediaTypes.jpg;
+  else if(text.startsWith('GIF87a')||text.startsWith('GIF89a')) actual=mediaTypes.gif;
+  else if(text.startsWith('RIFF')&&text.slice(8,12)==='WEBP') actual=mediaTypes.webp;
+  else if(text.startsWith('%PDF-')) actual=mediaTypes.pdf;
+  else if(text.startsWith('PK')&&(type===mediaTypes.xlsx||
+    ['PK\x03\x04','PK\x05\x06','PK\x07\x08'].some(signature=>text.startsWith(signature)))) actual=mediaTypes.xlsx;
+  if(actual ? actual!==type : !type.startsWith('text/')&&type!==mediaTypes.json)
+   fail('asset_type_mismatch','read_source','input');
+ } finally { await fileHandle.close(); }
+}
 async function readState(file=stateFile()) {
   return at('transfer_state','file_read',async()=>{
     try {
@@ -147,7 +171,7 @@ async function writeState(key,row,previous) {
       await fsp.writeFile(tmp,JSON.stringify({...state,[key]:row},null,2)+'\n',{mode:0o600,flag:'wx'});
       await fsp.rename(tmp,file);
     } finally {
-      await fsp.unlink(tmp).catch(()=>{});
+      await forgetTemporary(tmp);
       await handle.close();
       await fsp.unlink(lock);
     }
@@ -170,7 +194,22 @@ async function failureBody(response) {
   finally { void reader.cancel().catch(() => {}); }
 }
 
+let requestStage='request';
+let publishOperation;
+let hasSavedReceipt=false;
+const unfinishedFiles=new Set(),unfinishedDirectories=new Set();
+function trackedWriteStream(file){
+  const stream=fs.createWriteStream(file,{flags:'wx',mode:0o600});
+  stream.once('open',()=>unfinishedFiles.add(file));
+  return stream;
+}
+async function forgetTemporary(file){
+  try {await fsp.unlink(file);unfinishedFiles.delete(file);} catch(error) {
+    if(error?.code==='ENOENT')unfinishedFiles.delete(file);
+  }
+}
 async function request(stage, suffix, decode, init={}) {
+  requestStage=stage;
   const url = endpoint() + suffix;
   if (url.toLowerCase().startsWith('https:')) await at('config', 'certificate_setup', useSystemTrust);
   const response = await at(stage, 'network', () => fetch(url, {
@@ -178,13 +217,15 @@ async function request(stage, suffix, decode, init={}) {
   }));
   if (!response.ok) {
     if (response.status === 410) fail('upload_expired',stage,'expired');
-    const body = [413,422,503].includes(response.status) ? await failureBody(response) : null;
+    const body = [400,413,422,503].includes(response.status) ? await failureBody(response) : null;
     if (body?.error === 'asset_file_too_large') {
       const error=new TransferError('asset_file_too_large',stage,'size');
       if (Number.isSafeInteger(body.detail?.current) && Number.isSafeInteger(body.detail?.limit))
         error.size={actual:body.detail.current,limit:body.detail.limit};
       throw error;
     }
+    if (['asset_name_invalid','asset_extension_unsupported','asset_type_mismatch','asset_text_encoding_invalid','asset_xlsx_validation_failed','asset_xlsx_unsupported_zip'].includes(body?.error))fail(body.error,stage,'input');
+    if (body?.error === 'asset_upload_metadata_unavailable') fail(body.error,stage,'unavailable');
     if (body?.error === 'xlsx_expansion_limit') fail(body.error,stage,'size');
     if (body?.error === 'asset_busy') fail('asset_busy',stage,'busy');
     if (response.status===422 && body?.error==='upload_timeout') fail('upload_timeout',stage,'timeout');
@@ -223,6 +264,7 @@ async function snapshot(source,limit,task) {
   if (!info.isFile()||!info.size) fail('invalid_size','read_source','input');
   if (info.size>limit) throw sizeError(info.size,limit);
   const dir=await at('read_source','file_write',()=>fsp.mkdtemp(path.join(os.tmpdir(),'priors-transfer-')));
+  unfinishedDirectories.add(dir);
   const staged=path.join(dir,'source');
   const sha=crypto.createHash('sha256');
   let size=0;
@@ -233,36 +275,49 @@ async function snapshot(source,limit,task) {
         if(size>limit) return callback(sizeError(size,limit));
         sha.update(chunk);callback(null,chunk);
       },
-    }),fs.createWriteStream(staged,{flags:'wx',mode:0o600})));
+    }),trackedWriteStream(staged)));
     if(!size) fail('invalid_size','read_source','input');
     return await task(staged,size,sha.digest('hex'));
   } finally {
-    await fsp.unlink(staged).catch(()=>{});
-    await fsp.rmdir(dir).catch(()=>{});
+    await forgetTemporary(staged);
+    try {await fsp.rmdir(dir);unfinishedDirectories.delete(dir);} catch {}
   }
 }
 
 async function publish(file, themeId, idempotencyKey, resuming = false) {
   const localPath=path.resolve(file);
-  const name=safeName(path.basename(localPath));
+  const basename=path.basename(localPath);
+  if(/[\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(basename))fail('asset_name_invalid','read_source','input');
+  const name=safeName(basename);
+  const declaredType=mediaType(name);
+  if(!declaredType)fail('asset_extension_unsupported','read_source','input');
   const source=await at('read_source','file_read',()=>fsp.stat(localPath));
   if (!source.isFile() || !source.size) fail('invalid_size','read_source','input');
+  await validateSourceType(localPath,source.size,declaredType);
   const context=requestContext();
   const state=await readState();
   const key=idempotencyKey||crypto.randomUUID();
   const existing=Object.hasOwn(state,key)?state[key]:undefined;
+  publishOperation=key;
   if(existing) {
     // Reject a different destination or token before probing either endpoint.
     if(existing.endpoint_fingerprint!==context.endpoint_fingerprint || existing.credential_fingerprint!==context.credential_fingerprint ||
         existing.theme_id!==themeId) validateBinding(existing,{...context,theme_id:themeId});
   }
+  hasSavedReceipt=existing!==undefined;
   // An already committed operation can return its bound result without a new network request.
   const limit=existing ? 25_000_000 : source.size>MAX_BYTES ? await serverLimit() : MAX_BYTES;
   return snapshot(localPath,limit,async(staged,byte_size,sha256)=>{
+    await validateSourceType(staged,byte_size,declaredType);
     const binding={...context,theme_id:themeId,filename:name,byte_size,sha256};
     if(existing) {
       validateBinding(existing,binding);
-      if(existing.stage==='available') return publicReceipt(existing,true);
+      if(existing.stage==='available') {
+        const current=await request('status','/'+encodeURIComponent(existing.asset_id)+'/status',response=>response.json());
+        if (['scheduled','storage_pending','deleted'].includes(current?.state)) fail('asset_deleted','status','unavailable');
+        if (current?.state!=='available') fail('asset_not_available','status','indeterminate');
+        return publicReceipt(existing,true);
+      }
       if(byte_size>MAX_BYTES) {
         const current=await serverLimit();
         if(byte_size>current) throw sizeError(byte_size,current);
@@ -272,16 +327,18 @@ async function publish(file, themeId, idempotencyKey, resuming = false) {
     let started, beginState, lastSaved=existing;
     const save=async row=>{
       await writeState(key,row,lastSaved);
+      hasSavedReceipt=true;
       // Compare the representation that will be read back from JSON.
       lastSaved=JSON.parse(JSON.stringify(row));
     };
     const readBegin=()=>request('begin','/begin',response=>response.json(),{
         method:'POST',headers:{'content-type':'application/json'},
-        body:JSON.stringify({theme_id:themeId,filename:name,byte_size,idempotency_key:reservationKey}),
+        body:JSON.stringify({theme_id:themeId,filename:name,media_type:declaredType,byte_size,idempotency_key:reservationKey}),
       });
     const send=async () => {
       const begin=await readBegin();
       beginState=begin?.state;
+      if (['scheduled','storage_pending','deleted'].includes(begin?.state)) fail('asset_deleted','begin','unavailable');
       if(typeof begin?.upload_id!=='string') fail('asset_begin_invalid','begin','invalid_response');
       const uploadId=begin.upload_id;
       started={...existing,operation_id:key,...binding,stage:'begun',upload_id:uploadId,local_path:localPath,
@@ -294,7 +351,7 @@ async function publish(file, themeId, idempotencyKey, resuming = false) {
         catch (error) { if (error.code!=='asset_http_404') throw error; }
       }
       return request('upload',uploadPath+'/upload',response=>response.json(),
-        {method:'PUT',duplex:'half',headers:{'content-type':mediaType(name),'content-length':String(byte_size)},body:fs.createReadStream(staged)});
+        {method:'PUT',duplex:'half',headers:{'content-type':declaredType,'content-length':String(byte_size)},body:fs.createReadStream(staged)});
     };
     let result;
     try {
@@ -360,7 +417,7 @@ async function fetchAsset(assetId,destination,expectedHash) {
           if(size>expected) return callback(new TransferError('asset_size_mismatch','verify','integrity'));
           hash.update(chunk);callback(null,chunk);
         },
-      }),fs.createWriteStream(tmp,{flags:'wx',mode:0o600})
+      }),trackedWriteStream(tmp)
     )));
     if(size!==expected) fail('asset_size_mismatch','verify','integrity');
     const sha256=hash.digest('hex');
@@ -372,7 +429,7 @@ async function fetchAsset(assetId,destination,expectedHash) {
     },'asset_destination_write_failed');
     return {asset_id:assetId,local_path:target,filename,byte_size:size,sha256};
   } finally {
-    await fsp.unlink(tmp).catch(()=>{});
+    await forgetTemporary(tmp);
   }
 }
 async function resume(key,themeId) {
@@ -412,8 +469,20 @@ function diagnostic(error) {
   const known = error instanceof TransferError;
   const result = {error:known ? error.code : 'asset_transfer_failed',
     stage:known ? error.stage ?? 'transfer' : 'transfer', kind:known ? error.kind ?? 'transfer' : 'internal'};
+  if (result.error==='asset_transfer_unfinished'&&publishOperation!==undefined) {
+    result.operation_id=publishOperation;
+    result.hint=hasSavedReceipt?'Check or continue this upload with resume <operation_id> <theme_id>.':
+      'Repeat publish with the same operation_id.';
+  }
   if (result.error==='upload_timeout') result.hint='Upload timed out. Retry with resume <operation_id> <theme_id>.';
   if (result.error==='upload_expired') result.hint='Upload reservation expired. Retry with resume <operation_id> <theme_id>.';
+  if (result.error==='asset_name_invalid') result.hint='Remove control or directional characters from the filename.';
+  if (result.error==='asset_extension_unsupported') result.hint='Use a supported final filename extension.';
+  if (result.error==='asset_type_mismatch') result.hint='The filename extension and file contents must match.';
+  if (result.error==='asset_text_encoding_invalid') result.hint='Save the text file as UTF-8.';
+  if (result.error==='asset_xlsx_unsupported_zip') result.hint='Save as a standard single-part XLSX with fewer ZIP members.';
+  if (result.error==='asset_xlsx_validation_failed') result.hint='Save a valid XLSX without embedded objects or macros.';
+  if (result.error==='asset_upload_metadata_unavailable') result.hint='The server cannot read this upload’s filename. Ask the server administrator.';
   if (result.error==='xlsx_expansion_limit') result.hint='XLSX expansion exceeds 26 MiB per entry or 64 MiB in total.';
   if (known && error.size) result.detail=error.size;
   if (known && error.nodeCode) result.node_code = error.nodeCode;
@@ -425,9 +494,22 @@ function diagnostic(error) {
   return result;
 }
 module.exports = { safeName, mediaType, MAX_BYTES };
-if (require.main === module) main(process.argv.slice(2)).then(value => {
-  process.stdout.write(JSON.stringify(value) + '\n');
-}).catch(error => {
-  process.stderr.write(JSON.stringify(diagnostic(error)) + '\n');
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  const reportFailure = error => {
+    process.stderr.write(JSON.stringify(diagnostic(error)) + '\n');
+    process.exitCode = 1;
+  };
+  const unfinished = () => {
+    for(const file of unfinishedFiles)try{fs.unlinkSync(file);}catch{}
+    for(const directory of unfinishedDirectories)try{fs.rmdirSync(directory);}catch{}
+    reportFailure(new TransferError('asset_transfer_unfinished',requestStage,'network'));
+  };
+  process.once('beforeExit',unfinished);
+  main(process.argv.slice(2)).then(value => {
+    process.removeListener('beforeExit',unfinished);
+    process.stdout.write(JSON.stringify(value) + '\n');
+  },error => {
+    process.removeListener('beforeExit',unfinished);
+    reportFailure(error);
+  });
+}
