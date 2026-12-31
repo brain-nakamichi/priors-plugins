@@ -148,6 +148,7 @@ async function readState(file=stateFile()) {
     }
   });
 }
+const {retryFile} = require('./retry-file-operation.js');
 async function writeState(key,row,previous) {
   await at('transfer_state','file_write',async()=>{
     const file=stateFile();
@@ -156,7 +157,7 @@ async function writeState(key,row,previous) {
     const started=performance.now();
     let handle;
     for (;;) {
-      try { handle=await fsp.open(lock,'wx',0o600); break; }
+      try { handle=await retryFile(()=>fsp.open(lock,'wx',0o600)); break; }
       catch (error) {
         if (error.code!=='EEXIST') throw error;
         if (performance.now()-started>=3_000) fail('asset_transfer_state_busy');
@@ -168,12 +169,16 @@ async function writeState(key,row,previous) {
       const state=await readState(file);
       const current=Object.hasOwn(state,key)?state[key]:undefined;
       if (!isDeepStrictEqual(current,previous)) fail('asset_transfer_state_conflict');
-      await fsp.writeFile(tmp,JSON.stringify({...state,[key]:row},null,2)+'\n',{mode:0o600,flag:'wx'});
-      await fsp.rename(tmp,file);
+      // Reserve a private path, then rewrite our own file from byte zero on failure.
+      const reservation=await retryFile(()=>fsp.open(tmp,'wx',0o600));
+      await reservation.close();
+      const bytes=JSON.stringify({...state,[key]:row},null,2)+'\n';
+      await retryFile(()=>fsp.writeFile(tmp,bytes,{flag:'w'}));
+      await retryFile(()=>fsp.rename(tmp,file));
     } finally {
       await forgetTemporary(tmp);
       await handle.close();
-      await fsp.unlink(lock);
+      await retryFile(()=>fsp.unlink(lock));
     }
   });
 }
@@ -469,13 +474,11 @@ function diagnostic(error) {
   const known = error instanceof TransferError;
   const result = {error:known ? error.code : 'asset_transfer_failed',
     stage:known ? error.stage ?? 'transfer' : 'transfer', kind:known ? error.kind ?? 'transfer' : 'internal'};
-  if (result.error==='asset_transfer_unfinished'&&publishOperation!==undefined) {
+  if (['asset_transfer_unfinished','upload_timeout','upload_expired'].includes(result.error)&&publishOperation!==undefined) {
     result.operation_id=publishOperation;
     result.hint=hasSavedReceipt?'Check or continue this upload with resume <operation_id> <theme_id>.':
       'Repeat publish with the same operation_id.';
   }
-  if (result.error==='upload_timeout') result.hint='Upload timed out. Retry with resume <operation_id> <theme_id>.';
-  if (result.error==='upload_expired') result.hint='Upload reservation expired. Retry with resume <operation_id> <theme_id>.';
   if (result.error==='asset_name_invalid') result.hint='Remove control or directional characters from the filename.';
   if (result.error==='asset_extension_unsupported') result.hint='Use a supported final filename extension.';
   if (result.error==='asset_type_mismatch') result.hint='The filename extension and file contents must match.';
@@ -483,7 +486,7 @@ function diagnostic(error) {
   if (result.error==='asset_xlsx_unsupported_zip') result.hint='Save as a standard single-part XLSX with fewer ZIP members.';
   if (result.error==='asset_xlsx_validation_failed') result.hint='Save a valid XLSX without embedded objects or macros.';
   if (result.error==='asset_upload_metadata_unavailable') result.hint='The server cannot read this upload’s filename. Ask the server administrator.';
-  if (result.error==='xlsx_expansion_limit') result.hint='XLSX expansion exceeds 26 MiB per entry or 64 MiB in total.';
+  if (result.error==='xlsx_expansion_limit') result.hint='XLSX expansion exceeds a workbook limit. Keep [Content_Types].xml within 1 MiB for this upload.';
   if (known && error.size) result.detail=error.size;
   if (known && error.nodeCode) result.node_code = error.nodeCode;
   if (result.stage === 'arguments') result.usage = usage;

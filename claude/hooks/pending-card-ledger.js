@@ -29,6 +29,7 @@ function readLedger(env = process.env) {
   return { schema: 'priors.pending-cards.v1', sessions: {} };
 }
 
+const {retryFileSync} = require('../scripts/retry-file-operation.js');
 function writeLedger(data, env = process.env, nowMs = Date.now()) {
   const entries = Object.entries(data.sessions)
     .filter(([id, s]) => SESSION.test(id) && s && typeof s === 'object' && nowMs - Number(s.updated_at_ms || 0) <= MAX_AGE_MS
@@ -37,7 +38,11 @@ function writeLedger(data, env = process.env, nowMs = Date.now()) {
   const file = ledgerPath(env), temporary = `${file}.${process.pid}.tmp`;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(temporary, JSON.stringify({ schema: 'priors.pending-cards.v1', sessions: Object.fromEntries(entries) }), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(temporary, file);
+  try {
+    retryFileSync(() => fs.renameSync(temporary, file));
+  } finally {
+    try { fs.unlinkSync(temporary); } catch { /* already renamed or inaccessible */ }
+  }
 }
 
 /** What one tool result means for the list: {add:[{id,version,reason}], settle:[{id,version}], drop:[id]}. Pure. */

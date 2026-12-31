@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const {retryFileSync} = require('../scripts/retry-file-operation.js');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -104,7 +105,7 @@ function writeTurnState(state, env = process.env) {
   const temporary = `${file}.${crypto.randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporary, data, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    fs.renameSync(temporary, file);
+    retryFileSync(() => fs.renameSync(temporary, file));
     try { fs.chmodSync(file, 0o600); } catch { /* Windows / ACLs: best effort */ }
     return true;
   } catch {
@@ -239,7 +240,7 @@ function recordStopInvocation({ stopHookActive = false, invalidLines = 0 } = {},
   const temporary = `${file}.${crypto.randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporary, JSON.stringify(event), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    fs.renameSync(temporary, file);
+    retryFileSync(() => fs.renameSync(temporary, file));
   } catch {
     try { fs.unlinkSync(temporary); } catch { /* best effort */ }
     return { file, event: null, invalidLinesChanged: false };

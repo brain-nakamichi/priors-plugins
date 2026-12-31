@@ -1,7 +1,8 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto'),{spawnSync}=require('node:child_process');
 const {pendingCardNotice}=require('../hooks/pending-card-notice.js');
-const {handle,statePath}=require('../../codex-plugins/priors-hooks/hooks/retention-runtime.js');
+const {codexHooksRoot}=require('./sibling-fixtures.js');
+const codexRuntime=codexHooksRoot && path.join(codexHooksRoot,'hooks/retention-runtime.js');
 const sid=crypto.randomUUID(),tid=crypto.randomUUID();
 const ref=(id='GEN-1',version=1)=>({role:'primary',id,version});
 const saved=(card={state:'pending'})=>({operation:'remember',outcome_code:'recorded',resource_ids:[ref()],search_card:card,body:'PRIVATE-BODY',search_summary:'PRIVATE-SUMMARY'});
@@ -54,7 +55,8 @@ test('Claude executable appends pending guidance but keeps old success text; no 
  assert.match(run(maintain,{tool_name:'mcp__priors__maintain'}).stdout,/検索カード未作成/);
  for(const f of fs.readdirSync(dir))assert.doesNotMatch(fs.readFileSync(path.join(dir,f),'utf8'),/PRIVATE|FAKE-TOKEN|search_summary/);
 });
-test('Codex executable runtime keeps success silent; pending guidance preserves acknowledgement and ID-only state',t=>{
+test('Codex executable runtime keeps success silent; pending guidance preserves acknowledgement and ID-only state',{skip:!codexHooksRoot && 'Codex hooks sibling unavailable'},t=>{
+ const {handle,statePath}=require(codexRuntime);
  const dir=temp(t),env={PLUGIN_DATA:dir};
  handle({session_id:sid,turn_id:tid,hook_event_name:'UserPromptSubmit',prompt:'今後は短く回答する方針を採用'},env);
  const before=JSON.parse(fs.readFileSync(statePath(env),'utf8')).sessions[0].turns[0];
@@ -71,11 +73,12 @@ test('Codex executable runtime keeps success silent; pending guidance preserves 
  assert.doesNotMatch(fs.readFileSync(statePath(env),'utf8'),/PRIVATE|search_summary|search_card/);
 });
 
-test('both installed PostToolUse matchers route maintain to the executable without widening save audit',t=>{
+test('both installed PostToolUse matchers route maintain to the executable without widening save audit',{skip:!codexHooksRoot && 'Codex hooks sibling unavailable'},t=>{
+ const {handle,statePath}=require(codexRuntime);
  const {parseSavedResponse}=require('../hooks/save-response.js');
  const r={operation:'amend.split',outcome_code:'applied',resource_ids:[{...ref(),search_card:{state:'pending'}}]};
  assert.equal(parseSavedResponse('mcp__priors__maintain',r),null);
- for(const [client,root]of [['claude',path.resolve(__dirname,'..')],['codex',path.resolve(__dirname,'../../codex-plugins/priors-hooks')]]){
+ for(const [client,root]of [['claude',path.resolve(__dirname,'..')],['codex',codexHooksRoot]]){
   const dir=temp(t),env={...process.env,PLUGIN_DATA:dir,PRIORS_DECISION_AUDIT_FILE:path.join(dir,'audit.jsonl'),PRIORS_PROACTIVE_CANDIDATE_FILE:path.join(dir,'candidates.jsonl'),PRIORS_PENDING_CARD_FILE:path.join(dir,'pending-cards.json'),PRIORS_TURN_STATE_FILE:path.join(dir,'turn-state.json'),PRIORS_STOP_DIAGNOSTIC_FILE:path.join(dir,'stop.jsonl')};
   const groups=JSON.parse(fs.readFileSync(path.join(root,'hooks/hooks.json'),'utf8')).hooks.PostToolUse;
   const matched=groups.filter(g=>new RegExp(g.matcher).test('mcp__priors__maintain'));

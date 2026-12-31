@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const {retryFileSync} = require('../scripts/retry-file-operation.js');
 const os = require('os');
 const path = require('path');
 const { requestJson } = require('./update-https.js');
@@ -41,7 +42,7 @@ function writeState(file, state) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, file);
+    retryFileSync(() => fs.renameSync(tmp, file));
   } catch { /* notification must never break SessionStart */ }
 }
 

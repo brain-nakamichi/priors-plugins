@@ -164,6 +164,8 @@ test('missing detector/reader and CLI malformed input fail closed with fixed out
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'priors-sensitive-fault-'));
   try {
     fs.cpSync(path.join(ROOT, 'hooks'), path.join(dir, 'hooks'), { recursive: true });
+    fs.mkdirSync(path.join(dir,'scripts'));
+    fs.copyFileSync(path.join(ROOT,'scripts/retry-file-operation.js'),path.join(dir,'scripts/retry-file-operation.js'));
     const env = { ...process.env, PRIORS_AUTO_RECALL: '1', PRIORS_AUTO_RECALL_LIVE: '1', PRIORS_AUTO_REMEMBER: '0', PRIORS_DECISION_AUDIT_FILE: path.join(dir, 'audit'), PRIORS_PROACTIVE_CANDIDATE_FILE: path.join(dir, 'candidate') };
     for (const fault of ['malformed', 'sensitive-input.js', 'bounded-input.js']) {
       if (fault !== 'malformed') fs.rmSync(path.join(dir, 'hooks', fault));

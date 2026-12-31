@@ -4,7 +4,6 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const https = require('node:https');
 const tls = require('node:tls');
-const {existsSync} = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -225,10 +224,8 @@ test('asset transfer never falls back to a client memory token', async () => {
   finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
 
-const codexTransfer = [
-  '../../codex-plugins/priors/scripts/asset-transfer.js',
-  '../../codex/scripts/asset-transfer.js',
-].map(file => path.resolve(__dirname, file)).find(file => existsSync(file));
+const {codexRoot}=require('./sibling-fixtures.js');
+const codexTransfer=codexRoot && path.join(codexRoot,'scripts/asset-transfer.js');
 const claudeTransfer = path.resolve(__dirname, '../scripts/asset-transfer.js');
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 
@@ -413,7 +410,7 @@ test('asset TLS rejects an untrusted CA and adds the OS CA source to Node defaul
   assert.equal(await fs.readFile(target,'utf8'),'abc');
 });
 
-test('both transfer helpers classify bounded HTTP failures without exposing raw responses', async () => {
+test('both transfer helpers classify bounded HTTP failures without exposing raw responses', {skip:!codexRoot && 'Codex sibling unavailable'}, async () => {
   let status=410;
   let body={unexpected:'synthetic private description'};
   const server=http.createServer((req,res)=>{
@@ -437,14 +434,18 @@ test('both transfer helpers classify bounded HTTP failures without exposing raw 
     {status:503,error:'asset_http_503',kind:'indeterminate'},
   ];
   try {
-    for(const script of ['../scripts/asset-transfer.js','../../codex-plugins/priors/scripts/asset-transfer.js']){
+    for(const script of [claudeTransfer,codexTransfer]){
       for(const item of cases){
         ({status}=item);
         body={...item.body,unexpected:'synthetic private description'};
         await assert.rejects(run(process.execPath,[path.resolve(__dirname,script),'publish',source,'synthetic'],{env}),error=>{
           assert.equal(JSON.parse(error.stderr).error,item.error);
           if(item.kind) assert.equal(JSON.parse(error.stderr).kind,item.kind);
-          if(item.hint) assert.match(JSON.parse(error.stderr).hint,/resume <operation_id> <theme_id>/);
+          if(item.hint) {
+            const diagnostic=JSON.parse(error.stderr);
+            assert.match(diagnostic.operation_id,/^[0-9a-f-]{36}$/);
+            assert.match(diagnostic.hint,/publish with the same operation_id/);
+          }
           assert.doesNotMatch(error.stderr,/synthetic private description/);
           return true;
         });
@@ -486,7 +487,7 @@ test('simultaneous Claude and Codex transfers preserve both records in one state
 });
 
 
-test('both transfer CLIs refuse bad name or mismatched content without reaching the server',async()=>{
+test('both transfer CLIs refuse bad name or mismatched content without reaching the server', {skip:!codexRoot && 'Codex sibling unavailable'}, async()=>{
  let calls=0;
  const server=http.createServer((_,res)=>{calls++;res.writeHead(500).end();});
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -498,7 +499,7 @@ test('both transfer CLIs refuse bad name or mismatched content without reaching 
       ['report\u2068.txt','asset_name_invalid'],['report.xlsx','asset_type_mismatch']]){
    const source=path.join(dir,name);
    await fs.writeFile(source,'synthetic plain text');
-   for(const cli of ['../scripts/asset-transfer.js','../../codex-plugins/priors/scripts/asset-transfer.js']){
+   for(const cli of [claudeTransfer,codexTransfer]){
     const args=[path.resolve(__dirname,cli),'publish',source,'theme-fixture','type-fixture'];
     await assert.rejects(run(process.execPath,args,{env}),new RegExp(reason));
    }
@@ -589,7 +590,7 @@ test('both CLIs report the generated publish key before a receipt exists',async 
  }
 });
 
-test('upload replay reports deletion before requiring an upload id in both CLIs', async () => {
+test('upload replay reports deletion before requiring an upload id in both CLIs', {skip:!codexRoot && 'Codex sibling unavailable'}, async () => {
   let state = 'scheduled';
   const server = http.createServer((req, res) => {
     assert.equal(req.url, '/begin');
@@ -603,7 +604,7 @@ test('upload replay reports deletion before requiring an upload id in both CLIs'
     await fs.writeFile(source, 'synthetic');
     for (const [script, token] of [
       ['../scripts/asset-transfer.js', 'PRIORS_ASSET_TOKEN'],
-      ['../../codex-plugins/priors/scripts/asset-transfer.js', 'PRIORS_ASSET_TOKEN_CODEX'],
+      [codexTransfer, 'PRIORS_ASSET_TOKEN_CODEX'],
     ]) {
       for (state of ['scheduled', 'storage_pending', 'deleted']) {
         const env = { ...cleanEnv(), PRIORS_ASSET_ENDPOINT: 'http://127.0.0.1:' + server.address().port,
@@ -617,4 +618,57 @@ test('upload replay reports deletion before requiring an upload id in both CLIs'
     await new Promise(resolve => server.close(resolve));
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test('both transfer CLIs identify the saved operation in upload timeout diagnostics',async t=>{
+ const {dir,env}=await transferFixture(t);
+ const source=path.join(dir,'timeout.txt');
+ await fs.writeFile(source,'synthetic timeout fixture');
+ const server=http.createServer((req,res)=>{
+  req.resume();
+  if(req.method==='POST')res.end(JSON.stringify({upload_id:'fixture-upload',state:'staging'}));
+  else {res.statusCode=422;res.end(JSON.stringify({error:'upload_timeout'}));}
+ });
+ env.PRIORS_ASSET_ENDPOINT='http://127.0.0.1:'+await listenFixture(t,server);
+ for(const [index,script] of [claudeTransfer,codexTransfer].entries()){
+  const key='timeout-'+index;
+  const result=await transferError([script,'publish',source,'synthetic',key],env);
+  assert.equal(result.error,'upload_timeout');
+  assert.equal(result.operation_id,key);
+  assert.match(result.hint,/resume/);
+ }
+});
+
+test('both CLIs retry an interrupted state write and contested atomic rename', {skip:!codexRoot && 'Codex sibling unavailable'}, async t=>{
+ const {dir,env}=await transferFixture(t);
+ const source=path.join(dir,'retry.txt'),preload=path.join(dir,'contended.cjs');
+ await fs.writeFile(source,'synthetic contention fixture');
+ await fs.writeFile(preload,`const f=require('node:fs/promises');let writes=0,renames=0;
+  const write=f.writeFile,rename=f.rename;
+  f.writeFile=async (name,data,...args)=>{
+   if(String(name).startsWith(process.env.PRIORS_ASSET_TRANSFER_STATE+'.tmp-') && ++writes===1){
+    await write(name,'partial fixture',...args);
+    throw Object.assign(Error('write contention'),{code:'EPERM'});
+   }
+   return write(name,data,...args);
+  };
+  f.rename=async (from,to)=>{
+   if(to===process.env.PRIORS_ASSET_TRANSFER_STATE && ++renames<=2)
+    throw Object.assign(Error('rename contention'),{code:renames===1?'EPERM':'EBUSY'});
+   return rename(from,to);
+  };
+ `);
+ const server=http.createServer((req,res)=>{
+  req.resume();
+  res.end(JSON.stringify(req.method==='POST'?{upload_id:'fixture-upload',state:'staging'}:{asset_id:'fixture-asset',state:'available'}));
+ });
+ env.PRIORS_ASSET_ENDPOINT='http://127.0.0.1:'+await listenFixture(t,server);
+ for(const [index,script] of [claudeTransfer,codexTransfer].entries()){
+  const key='retry-'+index;
+  const result=await run(process.execPath,['--require',preload,script,'publish',source,'synthetic',key],{env});
+  assert.equal(JSON.parse(result.stdout).asset_id,'fixture-asset');
+  const state=JSON.parse(await fs.readFile(env.PRIORS_ASSET_TRANSFER_STATE,'utf8'));
+  assert.equal(state[key].stage,'available');
+ }
+ assert.ok(!(await fs.readdir(dir)).some(name=>name.endsWith('.lock')||name.includes('.tmp-')));
 });

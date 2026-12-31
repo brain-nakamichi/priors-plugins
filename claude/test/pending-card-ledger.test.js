@@ -92,3 +92,15 @@ test('the stop reminder carries the line, and the hooks run end to end without t
  const matcher=JSON.parse(fs.readFileSync(path.join(__dirname,'..','hooks','hooks.json'),'utf8')).hooks.PostToolUse[0].matcher;
  assert.ok(new RegExp(matcher).test(T('search_card')));
 });
+
+test('pending ledger retries transient EPERM during atomic replacement',t=>{
+ const e=env(t),rename=fs.renameSync;
+ let attempts=0;
+ t.mock.method(fs,'renameSync',(from,to)=>{
+  if(to===ledgerPath(e) && ++attempts<=2)throw Object.assign(Error('synthetic rename contention'),{code:'EPERM'});
+  return rename(from,to);
+ });
+ recordToolResult(sid,T('remember'),{},remembered('GEN-10',1,{state:'pending'}),e);
+ assert.equal(attempts,3);
+ assert.match(fs.readFileSync(ledgerPath(e),'utf8'),/GEN-10/);
+});

@@ -8,36 +8,37 @@ const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
+const {codexRoot,has,sibling}=require('./sibling-fixtures.js');
+const claudeRoot=path.resolve(__dirname,'..');
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'document-sync.js');
 const { classify, normalizeLf, repoPath, auditManifest, resolveDocument, resolveCommand, parseResolve, gitMerge } = require(SCRIPT);
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
-test('each plugin keeps its own manifests on one version, and the audit scripts stay aligned', () => {
-  const root = path.resolve(__dirname, '..', '..');
+test('each plugin keeps its own manifests on one version, and the audit scripts stay aligned', {skip:!codexRoot && 'Codex sibling unavailable'}, () => {
   // 2026-10-29: Claude and Codex are versioned separately. Every Codex release forces the user to re-trust its four hooks
   // (Codex ties trust to the plugin's content hash), so the Codex plugin is bumped only when its own files change
   // (docs/plugin-release.md). Within one plugin, every manifest still carries the same version.
   const claude = [
-    require(path.join(root, 'plugin/package.json')).version,
-    require(path.join(root, 'plugin/.claude-plugin/plugin.json')).version,
-    require(path.join(root, 'plugin/.claude-plugin/marketplace.json')).metadata.version,
-    require(path.join(root, 'plugin/.claude-plugin/marketplace.json')).plugins[0].version,
+    require(path.join(claudeRoot, 'package.json')).version,
+    require(path.join(claudeRoot, '.claude-plugin/plugin.json')).version,
+    require(path.join(claudeRoot, '.claude-plugin/marketplace.json')).metadata.version,
+    require(path.join(claudeRoot, '.claude-plugin/marketplace.json')).plugins[0].version,
   ];
   const codex = [
-    require(path.join(root, 'codex-plugins/priors/.codex-plugin/plugin.json')).version,
-    require(path.join(root, 'codex-plugins/marketplace.json')).plugins[0].version,
-    require(path.join(root, 'codex-plugins/marketplace.json')).metadata.version,
-    require(path.join(root, 'codex-plugins/marketplace.json')).version,
+    require(path.join(codexRoot, '.codex-plugin/plugin.json')).version,
+    ...(has('codex-plugins')?(()=>{
+      const marketplace=require(sibling('codex-plugins/marketplace.json'));
+      return [marketplace.plugins[0].version,marketplace.metadata.version,marketplace.version];
+    })():[]),
   ];
   for (const [name, versions] of [['claude', claude], ['codex', codex]]) {
     assert.match(versions[0], /^\d+\.\d+\.\d+$/, name);
     assert.deepEqual(versions, Array(versions.length).fill(versions[0]), `${name} manifests disagree`);
   }
-  assert.equal(fs.readFileSync(path.join(root, 'plugin/scripts/document-sync.js'), 'utf8'),
-    fs.readFileSync(path.join(root, 'codex-plugins/priors/scripts/document-sync.js'), 'utf8'));
-  for (const file of ['plugin/skills/priors/SKILL.md', 'codex-plugins/priors/skills/priors/SKILL.md',
-    'plugin/README.md', 'codex-plugins/priors/README.md']) {
-    const text = fs.readFileSync(path.join(root, file), 'utf8');
+  assert.equal(fs.readFileSync(path.join(claudeRoot, 'scripts/document-sync.js'), 'utf8'),
+    fs.readFileSync(path.join(codexRoot, 'scripts/document-sync.js'), 'utf8'));
+  for (const folder of [claudeRoot,codexRoot]) for (const file of ['skills/priors/SKILL.md','README.md']) {
+    const text = fs.readFileSync(path.join(folder, file), 'utf8');
     assert.doesNotMatch(text, /weak_match_summary_available/);
     assert.match(text, /include_summaries: true/);
     assert.match(text, /固定順序|fixed order/);
@@ -416,7 +417,7 @@ test('manifest initial status stays tied to its exact document and source tuple,
   assert.deepEqual(f.calls.filter((c) => c.action === 'audit_record').map((c) => c.audit.evidence), ['phase1_review', 'phase1_review', 'phase1_review']);
 });
 
-test('the 24-row initial manifest is accepted by the audit path and preserves only exact pathless observations', async () => {
+test('the 24-row initial manifest is accepted by the audit path and preserves only exact pathless observations', {skip:!has('docs') && 'docs fixture unavailable'}, async () => {
   const manifestFile = path.resolve(__dirname, '../../docs/document-audit-initial-20261023.json');
   const manifest = JSON.parse(await fs.promises.readFile(manifestFile, 'utf8'));
   assert.equal(manifest.documents.length, 24);

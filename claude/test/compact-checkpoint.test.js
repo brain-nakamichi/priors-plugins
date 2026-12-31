@@ -1,5 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+const {codexHooksRoot}=require('./sibling-fixtures.js');
 const core=require('../hooks/compact-checkpoint.js');
 const session='11111111-1111-4111-8111-111111111111', other='22222222-2222-4222-8222-222222222222';
 const id='pc-123456abcdef-11111111-remember-candidate';
@@ -83,16 +84,16 @@ for(const client of ['claude','codex']) {
   core.recordSave(client,session,['SECRET_VALUE'],[],env);core.preCompact(client,session,env);assert.equal(core.afterCompact(client,session,env),null);
  });
 }
-test('Codex real runtime feeds metadata and excludes harness/secret/subagent inputs',t=>{
- const env=fixture(t),{handle}=require('../../codex-plugins/priors-hooks/hooks/retention-runtime.js');
+test('Codex real runtime feeds metadata and excludes harness/secret/subagent inputs', {skip:!codexHooksRoot && 'Codex hooks sibling unavailable'}, t=>{
+ const env=fixture(t),{handle}=require(path.join(codexHooksRoot,'hooks/retention-runtime.js'));
  const input={hook_event_name:'UserPromptSubmit',session_id:session,turn_id:other,prompt:'次からは日本語で短く説明してほしい'};
  assert.ok(handle(input,env));core.preCompact('codex',session,env);assert.match(core.afterCompact('codex',session,env),/候補 1 件/);
  for(const extra of [{agent_id:'synthetic'},{source:'system'},{prompt:'Message Type: FINAL_ANSWER'},{prompt:'次から sk-proj-abcdefghijklmnopqrstuvwxyz0123456789 を使って'}])handle({...input,...extra,turn_id:'33333333-3333-4333-8333-333333333333'},env);
  core.preCompact('codex',session,env);assert.equal(core.afterCompact('codex',session,env),null);
 });
-test('compact adapters ignore transcript path, subagents and unrelated events',t=>{
+test('compact adapters ignore transcript path, subagents and unrelated events', {skip:!codexHooksRoot && 'Codex hooks sibling unavailable'}, t=>{
  for(const client of ['claude','codex']){
-  const env=fixture(t),adapter=require(client==='claude'?'../hooks/compact.js':'../../codex-plugins/priors-hooks/hooks/compact.js');
+  const env=fixture(t),adapter=require(client==='claude'?'../hooks/compact.js':path.join(codexHooksRoot,'hooks/compact.js'));
   core.recordSave(client,session,['GEN-5@1'],[],env);
   adapter.handle({hook_event_name:'PreCompact',session_id:session,transcript_path:'Z:/NEVER_READ',prompt:'NEVER_PERSIST'},env);
   assert.equal(adapter.handle({hook_event_name:'SessionStart',source:'compact',session_id:session,agent_id:'x'},env),null);
