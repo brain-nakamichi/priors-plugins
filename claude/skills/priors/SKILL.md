@@ -128,7 +128,7 @@ Priorsを使う場合、読取・書込に必要な session / theme の確認方
 - 今の作業に関わりそうなら `peer_updates`（`action: list`）で順に読む。中身を確かめた連続ページだけを `ack`（`review_handle`・`expected_read_version`・`session_id`）する。handle の値は記憶や文書に書かない。status・通知・`get` では既読にならない。既読は同意や完了ではない。
 - `more: true` でも次のページが空のことがある（自分の書込で連番が進んだ分）。空のページも確かめたなら `ack` してよい。
 - 通知の題名が省かれた（`details_omitted: true`）ときは、next_actions の `peer_updates`（`action: status`）で短い一覧を見られる。
-- `uninitialized` のときは自動で始めず、`initialize`（`retained_start` か `now`）を利用者と決める。新着は根拠の候補で、許可ではない。動く前に元の記憶・文書・作業の状態を自分で確かめる。
+- `window_days:7` なら個人は開始不要。共有の `uninitialized` は自動で始めず、`initialize`（`retained_start` か `now`）を利用者と決める。7日超は未確認のまま対象外。久々なら必要に応じ recall。新着は許可ではなく、操作前に原本を確認。
 
 テーマ一覧が選択判断に役立つ場合は `theme_list` で最新一覧を取る（一覧に無いだけで不存在としない）。
 
